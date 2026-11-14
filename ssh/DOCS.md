@@ -598,6 +598,11 @@ again; skills you add yourself are never touched.
 - `EditDashboard` — change dashboards, views and cards (`ha-dashboard`).
 - `ReloadConfig` — apply YAML changes, choosing between `ha-reload`
   and `ha core restart` and validating first.
+- `/terminal` — open a plain shell in a second tmux window next to
+  Claude, or switch back to the one already open, and print how to move
+  between the two (`Ctrl-b l` toggles). Claude never runs this one on its
+  own. A new tmux window opened with `Ctrl-b c` starts another Claude
+  instead, since every new shell launches Claude.
 
 ## Known issues and limitations
 

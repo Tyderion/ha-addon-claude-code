@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# ==============================================================================
+# Home Assistant Community App: SSH & Claude Code Terminal
+# Opens a plain shell next to Claude Code, for the /terminal skill
+#
+# Claude runs in a tmux window, and every new shell starts Claude again unless
+# CLAUDE_RUNNING is set, so a plain `Ctrl-b c` only gives a second Claude. This
+# opens a window named "terminal" with CLAUDE_RUNNING set and switches to it,
+# or switches to the one already open. The new shell prints how to move
+# between the two windows, and the same text goes to stdout for Claude to
+# repeat. Always exits 0: the skill injects stdout, so failures are messages.
+#
+# `claude-terminal --hint` is what runs inside the new window: it prints the
+# keys, then replaces itself with a login shell.
+# ==============================================================================
+readonly WINDOW_NAME=terminal
+
+# print_keys CLAUDE_WINDOW SHELL_WINDOW
+print_keys() {
+    cat << EOF
+This shell is tmux window $2. Claude keeps running in window $1.
+Press Ctrl-b, let go, then the key:
+
+  Ctrl-b l    switch between Claude and this shell
+  Ctrl-b $1    go to Claude
+  Ctrl-b $2    go to this shell
+  /terminal   (typed in Claude) come back to this shell
+  exit        close this shell
+EOF
+}
+
+if [[ ${1-} == --hint ]]; then
+    print_keys "${CLAUDE_WINDOW-?}" \
+        "$(tmux display-message -p -t "${TMUX_PANE}" '#{window_index}')"
+    echo
+    unset CLAUDE_WINDOW
+    exec "$(tmux show-options -gv default-shell)" -l
+fi
+
+if [[ -z ${TMUX-} || -z ${TMUX_PANE-} ]]; then
+    echo "Claude is not running inside tmux here (an SSH login with" \
+        "share_sessions off), so there is no second window to open. Leave" \
+        "Claude with /exit for a shell, and run \`claude --continue\` to come back."
+    exit 0
+fi
+
+IFS=' ' read -r session claude_window < <(
+    tmux display-message -p -t "${TMUX_PANE}" '#{session_id} #{window_index}'
+)
+
+# Reuse an open shell window, unless Claude itself was started in it
+shell_window=$(tmux list-windows -t "${session}" \
+    -F '#{window_index} #{window_name}' \
+    | awk -v name="${WINDOW_NAME}" -v skip="${claude_window}" \
+        '$2 == name && $1 != skip { print $1; exit }')
+
+if [[ -n ${shell_window} ]]; then
+    tmux select-window -t "${session}:${shell_window}"
+    echo "Switched to the shell already open in window ${shell_window}."
+else
+    if ! shell_window=$(tmux new-window -P -F '#{window_index}' \
+        -t "${session}:" -n "${WINDOW_NAME}" \
+        -e CLAUDE_RUNNING=1 -e CLAUDE_WINDOW="${claude_window}" \
+        -- "$0" --hint 2>&1); then
+        echo "Could not open a tmux window: ${shell_window}"
+        exit 0
+    fi
+    echo "Opened a shell in window ${shell_window} and switched to it."
+fi
+echo
+print_keys "${claude_window}" "${shell_window}"
