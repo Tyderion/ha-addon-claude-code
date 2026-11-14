@@ -38,19 +38,23 @@ expect() {
     fi
 }
 
-# capture_until WINDOW NEEDLE: the window's screen once NEEDLE shows, or after 5s
-capture_until() {
-    local screen i
+# wait_for COMMAND...: until COMMAND succeeds, for at most 5s
+wait_for() {
+    local i
     for ((i = 0; i < 50; i++)); do
-        screen=$(t capture-pane -p -t "homeassistant:$1")
-        [[ ${screen} == *"$2"* ]] && break
+        "$@" && return
         sleep 0.1
     done
-    printf '%s' "${screen}"
 }
+
+screen() { t capture-pane -p -t "homeassistant:$1"; }
+screen_has() { [[ $(screen "$1") == *"$2"* ]]; }
+one_window() { [[ $(t list-windows | wc -l) == 1 ]]; }
 
 # A clean HOME keeps the developer's own rc files out of the login shell
 export HOME="${WORK}"
+# Inside the add-on the runner's own shell has it, and the server would pass it on
+unset CLAUDE_RUNNING
 t -f /dev/null new-session -d -s homeassistant -x 100 -y 30 /bin/bash
 t set-option -g base-index 1
 t set-option -g default-shell /bin/bash
@@ -73,15 +77,13 @@ expect "first run: names the window" \
 expect "first run: switches to it" \
     "$(t display-message -p -t homeassistant '#{window_index}')" "2"
 
-screen=$(capture_until 2 "Claude keeps running in window 1")
-expect "new shell: prints the keys" "${screen}" \
+wait_for screen_has 2 "Claude keeps running in window 1"
+expect "new shell: prints the keys" "$(screen 2)" \
     "This shell is tmux window 2. Claude keeps running in window 1."
 
-t send-keys -t homeassistant:2 \
-    'echo "RUNNING=${CLAUDE_RUNNING-unset} WINDOW=${CLAUDE_WINDOW-unset}"' Enter
-screen=$(capture_until 2 "RUNNING=1")
-expect "new shell: CLAUDE_RUNNING set, CLAUDE_WINDOW gone" "${screen}" \
-    "RUNNING=1 WINDOW=unset"
+t send-keys -t homeassistant:2 'echo "RUNNING=${CLAUDE_RUNNING-unset}"' Enter
+wait_for screen_has 2 "RUNNING=1"
+expect "new shell: CLAUDE_RUNNING set" "$(screen 2)" "RUNNING=1"
 
 t select-window -t homeassistant:1
 out=$(as_claude)
@@ -92,10 +94,7 @@ expect "second run: switches to it" \
     "$(t display-message -p -t homeassistant '#{window_index}')" "2"
 
 t send-keys -t homeassistant:2 'exit' Enter
-for ((i = 0; i < 50; i++)); do
-    [[ $(t list-windows | wc -l) == 1 ]] && break
-    sleep 0.1
-done
+wait_for one_window
 expect "exit: back in Claude's window" \
     "$(t display-message -p -t homeassistant '#{window_index}')" "1"
 

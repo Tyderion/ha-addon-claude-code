@@ -11,31 +11,30 @@
 # between the two windows, and the same text goes to stdout for Claude to
 # repeat. Always exits 0: the skill injects stdout, so failures are messages.
 #
-# `claude-terminal --hint` is what runs inside the new window: it prints the
-# keys, then replaces itself with a login shell.
+# `claude-terminal --hint CLAUDE_WINDOW` is what runs inside the new window: it
+# prints the keys, then replaces itself with a login shell (tmux sets SHELL to
+# its default-shell in every pane).
 # ==============================================================================
 readonly WINDOW_NAME=terminal
 
-# print_keys CLAUDE_WINDOW SHELL_WINDOW
+# print_keys CLAUDE_WINDOW SHELL_WINDOW. Ctrl-b plus a digit only reaches
+# windows 0-9, so a two-digit window gets no line of its own.
 print_keys() {
-    cat << EOF
-This shell is tmux window $2. Claude keeps running in window $1.
-Press Ctrl-b, let go, then the key:
-
-  Ctrl-b l    switch between Claude and this shell
-  Ctrl-b $1    go to Claude
-  Ctrl-b $2    go to this shell
-  /terminal   (typed in Claude) come back to this shell
-  exit        close this shell
-EOF
+    echo "This shell is tmux window $2. Claude keeps running in window $1."
+    echo "Press Ctrl-b, let go, then the key:"
+    echo
+    echo "  Ctrl-b l    switch between Claude and this shell"
+    ((${#1} == 1)) && echo "  Ctrl-b $1    go to Claude"
+    ((${#2} == 1)) && echo "  Ctrl-b $2    go to this shell"
+    echo "  /terminal   (typed in Claude) come back to this shell"
+    echo "  exit        close this shell"
 }
 
 if [[ ${1-} == --hint ]]; then
-    print_keys "${CLAUDE_WINDOW-?}" \
+    print_keys "$2" \
         "$(tmux display-message -p -t "${TMUX_PANE}" '#{window_index}')"
     echo
-    unset CLAUDE_WINDOW
-    exec "$(tmux show-options -gv default-shell)" -l
+    exec "${SHELL}" -l
 fi
 
 if [[ -z ${TMUX-} || -z ${TMUX_PANE-} ]]; then
@@ -61,8 +60,7 @@ if [[ -n ${shell_window} ]]; then
 else
     if ! shell_window=$(tmux new-window -P -F '#{window_index}' \
         -t "${session}:" -n "${WINDOW_NAME}" \
-        -e CLAUDE_RUNNING=1 -e CLAUDE_WINDOW="${claude_window}" \
-        -- "$0" --hint 2>&1); then
+        -e CLAUDE_RUNNING=1 -- "$0" --hint "${claude_window}" 2>&1); then
         echo "Could not open a tmux window: ${shell_window}"
         exit 0
     fi
