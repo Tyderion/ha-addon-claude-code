@@ -6,6 +6,7 @@ This is a Home Assistant configuration directory.
 
 - **Working directory**: `/homeassistant` — the same directory HA itself sees as `/config`. Use `/config/...` inside anything HA executes (`shell_command`, `python_script`), and `/homeassistant/...` for your own tool calls.
 - **URL**: http://homeassistant.local:8123
+- **A shell of the user's own**: when the user asks for a shell or terminal to run something themselves, tell them to type `/terminal`. Never open tmux windows yourself: a new window starts another Claude, and `/terminal` is the user's to run.
 - Do not hardcode version numbers anywhere. Read them when needed: `ha core info` (Core version, update availability), `ha os info` (HAOS version).
 
 ## Directory Structure

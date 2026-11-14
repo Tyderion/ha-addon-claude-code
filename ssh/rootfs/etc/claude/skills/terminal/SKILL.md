@@ -1,9 +1,9 @@
 ---
 name: terminal
-description: Opens a plain shell in a second tmux window next to Claude Code and
-  shows how to switch between the two. Only the user runs it, as
-  /terminal.
+description: Opens a plain shell in a second tmux window next to Claude Code, or
+  switches to the one already open, and shows how to switch between the two.
 disable-model-invocation: true
+# For the ! injection below; the body forbids running it a second time
 allowed-tools: Bash(claude-terminal)
 ---
 
@@ -13,6 +13,6 @@ allowed-tools: Bash(claude-terminal)
 
 !`claude-terminal`
 
-Show the user that output as it is, with the key list in a code block,
-and add nothing else. Do not run `claude-terminal` or any `tmux`
-command again yourself.
+Repeat that output to the user word for word and add nothing. If it
+contains the indented key lines, put those lines in a code block. Do not
+run `claude-terminal` or any `tmux` command yourself.

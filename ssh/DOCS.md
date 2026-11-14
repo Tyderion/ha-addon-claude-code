@@ -602,7 +602,8 @@ again; skills you add yourself are never touched.
   Claude, or switch back to the one already open, and print how to move
   between the two (`Ctrl-b l` toggles). Claude never runs this one on its
   own. A new tmux window opened with `Ctrl-b c` starts another Claude
-  instead, since every new shell launches Claude.
+  instead, since every new shell launches Claude. Needs tmux: on an SSH
+  login with `share_sessions` disabled it opens nothing and explains why.
 
 ## Known issues and limitations
 
