@@ -30,11 +30,29 @@ rather than writing ad-hoc `ha_lib` scripts or `curl`.
 ha-secrets keys [--search TEXT]                     # names and comments, never values
 ha-secrets webhook <key> [--comment TEXT]           # generate an id, store it, print it
 ha-secrets fire <key> [--data K=V ... | --json BODY] [--method POST|PUT]   # exit 1 on 4xx/5xx
-ha-secrets add <key> <value|-> [--comment TEXT]     # asks the user first; - reads stdin; never echoes the value
+ha-secrets add <key> [value|-] [--comment TEXT]    # asks the user first; no value or - reads stdin; never echoes the value
 ha-secrets get <key>                                # asks the user first
 ```
 
 Output is YAML by default (`--format json` for JSON).
+
+## A Value Only the User Has
+
+When the user has to supply a password, API key or token you don't have,
+never ask them to paste it into the chat or to run it with `!`: whatever
+they type in the chat, a `!` command included, stays in the transcript.
+Have them add it in a shell of their own instead, and give them the exact
+command with the key filled in:
+
+1. Type `/terminal`. It opens a plain shell next to Claude.
+2. Run `ha-secrets add <key> --comment "<what uses it>"`. With no value it
+   asks for it at a hidden prompt, so it stays off the screen and out of
+   the shell history.
+3. Switch back to Claude with `Ctrl-b l` and say it is done.
+
+Then check it with `ha-secrets keys --search <key>` and use it as
+`!secret <key>`. A value the user already wrote in the chat is in the
+transcript anyway; store that one with `ha-secrets add <key> <value>`.
 
 ## Webhooks
 

@@ -113,6 +113,7 @@ pass	ha-secrets webhook x3_webhook_id --comment 'X3 reader'
 pass	ha-secrets fire x3_webhook_id --data ok=true
 ask	ha-secrets get router_password
 ask	ha-secrets add api_token abc123
+ask	ha-secrets add api_token --comment "NAS API"
 ask	ha-secrets get router_password --dry-run
 ask	cd /homeassistant && ha-secrets keys; ha-secrets get router_password
 ask	bash -c "ha-secrets get router_password"

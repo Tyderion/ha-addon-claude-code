@@ -178,6 +178,35 @@ class Add(Secrets):
             sys.stdin = old
         self.assertEqual(yaml.safe_load(self.read())["token"], "from-stdin")
 
+    def test_no_value_at_a_terminal_prompts_hidden(self):
+        class Tty(io.StringIO):
+            def isatty(self):
+                return True
+
+        prompts = []
+
+        def getpass(prompt):
+            prompts.append(prompt)
+            return "typed"
+
+        old, real = sys.stdin, self.tool.getpass.getpass
+        sys.stdin, self.tool.getpass.getpass = Tty(), getpass
+        try:
+            self.run_ok("add", "token")
+        finally:
+            sys.stdin, self.tool.getpass.getpass = old, real
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("token", prompts[0])
+        self.assertEqual(yaml.safe_load(self.read())["token"], "typed")
+
+    def test_no_value_without_a_terminal_reads_stdin(self):
+        old = sys.stdin
+        sys.stdin = io.StringIO("")
+        try:
+            self.assertIn("empty", self.run_fail("add", "token"))
+        finally:
+            sys.stdin = old
+
     def test_value_not_printed(self):
         self.assertNotIn("s3cret", json.dumps(self.run_ok("add", "k", "s3cret")))
 

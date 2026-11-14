@@ -5,7 +5,7 @@ Usage:
   ha-secrets keys [--search TEXT]
   ha-secrets webhook KEY [--comment TEXT]
   ha-secrets fire KEY [--data KEY=VALUE ... | --json BODY] [--method M]
-  ha-secrets add KEY VALUE [--comment TEXT]
+  ha-secrets add KEY [VALUE] [--comment TEXT]
   ha-secrets get KEY
 
 keys     lists the secret names and the comment above each, never a value.
@@ -16,7 +16,9 @@ fire     sends a test request to the webhook stored under KEY, without the
          id ever appearing in the command or the output. Home Assistant
          answers 200 whether or not anything listens on that id, so check
          the automation's trace to see what it did.
-add      appends KEY with a literal value (`-` reads it from stdin).
+add      appends KEY with a literal value. Without one (or with `-`) it reads
+         stdin, which at a terminal is a hidden prompt: that is how a user
+         adds a secret Claude should never see, from a /terminal shell.
 get      prints one value.
 
 webhook and add refuse a KEY that already exists and never change existing
@@ -27,6 +29,7 @@ Accepts --format yaml|json (default: yaml).
 """
 
 import argparse
+import getpass
 import json
 import os
 import re
@@ -227,8 +230,21 @@ def run_fire(args):
         sys.exit(1)
 
 
+def read_value(args):
+    """The value to add: the argument, or stdin for `-` (the default).
+
+    At a terminal it is a hidden prompt, so a value typed by the user stays
+    off the screen and out of the shell history.
+    """
+    if args.value != "-":
+        return args.value
+    if sys.stdin.isatty():
+        return getpass.getpass(f"Value for {args.key} (typing is hidden): ")
+    return sys.stdin.read().rstrip("\n")
+
+
 def run_add(args):
-    value = sys.stdin.read().rstrip("\n") if args.value == "-" else args.value
+    value = read_value(args)
     if not value:
         raise RuntimeError("refusing to add an empty value")
     append(args.key, value, args.comment)
@@ -284,7 +300,13 @@ def main():
         "add", parents=[FORMAT_PARENT], help="Append KEY with a literal value"
     )
     p.add_argument("key")
-    p.add_argument("value", help="The value, or - to read it from stdin")
+    p.add_argument(
+        "value",
+        nargs="?",
+        default="-",
+        help="The value, or - (the default) to read it from stdin; at a "
+        "terminal that is a hidden prompt",
+    )
     p.add_argument("--comment", metavar="TEXT", help="Comment line(s) above it")
     p.set_defaults(func=run_add)
 
