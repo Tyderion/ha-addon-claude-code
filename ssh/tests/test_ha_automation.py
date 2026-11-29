@@ -534,12 +534,21 @@ class Create(Base):
         for target, word in cases.items():
             err = self.fails("create", self.new_input(), "--to", target)
             self.assertIn(word, err, target)
-        self.assertIn(
-            "!include_dir_merge_list",
-            self.fails("create", self.new_input(), "--to", "elsewhere.yaml"),
+        # a directory include exists, so the hint names it
+        err = self.fails("create", self.new_input(), "--to", "elsewhere.yaml")
+        self.assertIn("`automations/`", err)
+        self.assertNotIn("To register a directory", err)
+        self.assertEqual(before, self.snapshot())
+
+    def test_refusal_without_a_directory_include_says_how_to_add_one(self):
+        lines = CONFIGURATION.splitlines(keepends=True)
+        self.put(
+            "configuration.yaml",
+            "".join(l for l in lines if "!include_dir_merge_list" not in l),
         )
-        after = self.snapshot()
-        self.assertEqual(before, after)
+        err = self.fails("create", self.new_input(), "--to", "elsewhere.yaml")
+        self.assertIn("To register a directory", err)
+        self.assertIn("!include_dir_merge_list", err)
 
     def test_input_that_is_not_one_automation(self):
         for text in ("- alias: a\n- alias: b\n", "just a string\n", "{alias: x}\n"):

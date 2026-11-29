@@ -1111,11 +1111,23 @@ def resolve_target(disc, to):
                 "(see `ha-automation files`)"
             )
         return path
-    hint = (
-        "To register a directory, add `automation split: !include_dir_merge_list "
-        "automations/` to configuration.yaml and create the directory (ask the "
-        "user first, since that edits configuration.yaml)."
-    )
+    dirs = [
+        os.path.relpath(src["file"], disc.cfg) + "/"
+        for src in disc.sources
+        if src["kind"] == "directory" and src["tag"] == "!include_dir_merge_list"
+    ]
+    if dirs:
+        hint = (
+            "Put it in a `*.yaml` file under "
+            + " or ".join(f"`{d}`" for d in dirs)
+            + ", which Home Assistant already reads."
+        )
+    else:
+        hint = (
+            "To register a directory, add `automation split: !include_dir_merge_list "
+            "automations/` to configuration.yaml and create the directory (ask the "
+            "user first, since that edits configuration.yaml)."
+        )
     raise RuntimeError(f"{path} is outside every automation include. {hint}")
 
 
