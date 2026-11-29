@@ -1,4 +1,4 @@
-# Home Assistant App: SSH & Claude Code Terminal
+# Home Assistant App: Claude Code (+ SSH Terminal)
 
 This app allows you to log in to your Home Assistant instance using
 SSH or a Web Terminal, giving you access to your folders and
@@ -14,7 +14,7 @@ this version focuses on security, usability, and AI-assisted configuration.
 
 ## WARNING
 
-The SSH & Claude Code Terminal app is very powerful and gives you access
+The Claude Code (+ SSH Terminal) app is very powerful and gives you access
 to almost all tools and hardware of your system.
 
 While this app is created and maintained with care and with security in mind,
@@ -71,10 +71,10 @@ To install it, you need to add this repository as a custom repository:
    https://github.com/Tyderion/ha-addon-claude-code
    ```
 1. Click **Add** and then **Close**.
-1. Refresh the page and find "SSH & Claude Code Terminal" in the app store.
+1. Refresh the page and find "Claude Code (+ SSH Terminal)" in the app store.
 1. Click **Install**.
 1. Configure the `username` and `password`/`authorized_keys` options.
-1. Start the "SSH & Claude Code Terminal" app.
+1. Start the "Claude Code (+ SSH Terminal)" app.
 1. Check the logs of the app to see if everything went well.
 
 ## Configuration

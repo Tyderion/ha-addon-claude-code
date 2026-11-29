@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
 # ==============================================================================
-# Home Assistant Community App: SSH & Claude Code Terminal
+# Home Assistant Community App: Claude Code (+ SSH Terminal)
 # Wraps the Claude Code binary to pin the session display name
 #
 # When the `claude_session_name` option is set, every session gets

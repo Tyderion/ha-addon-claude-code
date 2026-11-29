@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck shell=bash
 # ==============================================================================
-# Home Assistant Community App: SSH & Claude Code Terminal
+# Home Assistant Community App: Claude Code (+ SSH Terminal)
 # Opens a plain shell next to Claude Code, for the /terminal skill
 #
 # Claude runs in a tmux window, and every new shell starts Claude again unless

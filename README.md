@@ -1,4 +1,4 @@
-# Home Assistant App: SSH & Claude Code Terminal
+# Home Assistant App: Claude Code (+ SSH Terminal)
 
 [![License][license-shield]](LICENSE.md)
 
@@ -59,7 +59,7 @@ This app is not part of the official Home Assistant app repository. To install i
    https://github.com/Tyderion/ha-addon-claude-code
    ```
 6. Click **Add** and then **Close**
-7. Refresh the page and find "SSH & Claude Code Terminal" in the app store
+7. Refresh the page and find "Claude Code (+ SSH Terminal)" in the app store
 8. Click **Install**
 
 After installation, configure your username and password or SSH keys, then start the app.

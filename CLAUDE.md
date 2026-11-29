@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Home Assistant add-on: **SSH & Claude Code Terminal** — a fork of the community
+Home Assistant add-on: **Claude Code (+ SSH Terminal)** — a fork of the community
 "Advanced SSH & Web Terminal" add-on with Claude Code pre-installed. The repo is
 an add-on repository (`repository.yaml`) containing one add-on in `ssh/`.
 
