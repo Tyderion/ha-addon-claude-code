@@ -28,27 +28,35 @@ export CLAUDE_ADDON_ENV="${WORK}/addon.env"
 failures=0
 total=0
 
-# expect LABEL CONDITION...
+# expect LABEL HAYSTACK NEEDLE
 expect() {
-    local label=$1
-    shift
     total=$((total + 1))
-    if "$@"; then
-        printf 'ok    %s\n' "${label}"
+    if [[ $2 == *"$3"* ]]; then
+        printf 'ok    %s\n' "$1"
     else
-        printf 'FAIL  %s\n      output: %s\n' "${label}" "${out}"
+        printf 'FAIL  %s\n      wanted: %s\n      got:    %s\n' "$1" "$3" "$2"
         failures=$((failures + 1))
     fi
 }
 
-out=$(env -u TMUX -u TMUX_PANE bash "${SCRIPT}" 2>&1)
-status=$?
-expect "outside tmux exits 0" test "${status}" -eq 0
-expect "outside tmux starts no Claude" test "${out}" = "${out/STUB CLAUDE/}"
-expect "outside tmux says how to get Claude" test "${out}" != "${out/tmux attach -t homeassistant/}"
+# reject LABEL HAYSTACK NEEDLE
+reject() {
+    total=$((total + 1))
+    if [[ $2 != *"$3"* ]]; then
+        printf 'ok    %s\n' "$1"
+    else
+        printf 'FAIL  %s\n      unwanted: %s\n      got:      %s\n' "$1" "$3" "$2"
+        failures=$((failures + 1))
+    fi
+}
 
-out=$(TMUX=/tmp/fake,1,0 TMUX_PANE=%1 bash "${SCRIPT}" 2>&1)
-expect "inside tmux starts Claude" test "${out}" = "STUB CLAUDE []"
+out=$(env -u TMUX bash "${SCRIPT}" 2>&1)
+expect "outside tmux exits 0" "status=$?" "status=0"
+reject "outside tmux starts no Claude" "${out}" "STUB CLAUDE"
+expect "outside tmux says how to get Claude" "${out}" "tmux new -A -s homeassistant"
+
+out=$(TMUX=/tmp/fake,1,0 bash "${SCRIPT}" 2>&1)
+expect "inside tmux starts Claude" "${out}" "STUB CLAUDE []"
 
 printf '\n%d/%d passed\n' $((total - failures)) "${total}"
 ((failures == 0))

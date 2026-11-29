@@ -227,8 +227,9 @@ either of them. With `claude_autostart_session` on, that session is already
 running when you log in.
 
 When `false`, an SSH login gets a plain shell of its own, without Claude Code.
-Run `claude` there to start one, or `tmux attach -t homeassistant` to reach the
-web terminal's session after all. Defaults to `false`.
+Run `claude` there to start one, or `tmux new -A -s homeassistant` to join the
+web terminal's session after all; if the web terminal isn't open yet, that
+starts the session, Claude Code included. Defaults to `false`.
 
 #### Option: `packages`
 

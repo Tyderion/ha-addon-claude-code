@@ -49,6 +49,8 @@ jobs:
         run: bash ssh/tests/rewrite-tool-path.test.sh
       - name: 🚀 Run claude wrapper tests
         run: bash ssh/tests/claude-wrapper.test.sh
+      - name: 🚀 Run claude autostart tests
+        run: bash ssh/tests/claude-autostart.test.sh
       - name: 🚀 Run Python tool tests
         run: |
           python3 ssh/tests/test_ha_entities.py

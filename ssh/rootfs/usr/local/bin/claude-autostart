@@ -28,7 +28,7 @@ fi
 # Called, not exec'd, by the rc files, so exiting here leaves the shell running
 if [[ -z ${TMUX-} ]]; then
     echo "Plain shell, without Claude Code. Run \`claude\` to start one, or" \
-        "\`tmux attach -t homeassistant\` for the web terminal's session."
+        "\`tmux new -A -s homeassistant\` for the web terminal's session."
     exit 0
 fi
 
@@ -46,7 +46,6 @@ claim_continue() {
 
 if [[ ${CLAUDE_CONTINUE_SESSION} == true ]] \
     && [[ -n ${TTYD-} ]] \
-    && [[ -n ${TMUX-} ]] \
     && has_transcript \
     && claim_continue; then
     exec claude --continue
