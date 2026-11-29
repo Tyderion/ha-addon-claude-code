@@ -4,11 +4,16 @@
 # Home Assistant Community App: SSH & Claude Code Terminal
 # Starts the Claude Code session that the shell rc files auto-launch
 #
+# Only inside tmux: the web terminal and the boot session always run there,
+# and so do SSH logins with `share_sessions` on, which attach to that session.
+# Outside tmux is an SSH login with `share_sessions` off, which stays a plain
+# shell, so a login never starts a second Claude next to the web terminal's.
+#
 # With the `claude_continue_session` option on, the first auto-start in the
 # web terminal's tmux session (opened by ttyd, or at boot) continues the most
 # recent conversation in the working directory. Everything else starts fresh:
-# SSH logins, further tmux windows, and a manual `claude`, so two Claude
-# processes never end up on the same conversation.
+# further tmux windows and a manual `claude`, so two Claude processes never
+# end up on the same conversation.
 # ==============================================================================
 readonly ADDON_ENV="${CLAUDE_ADDON_ENV:-/etc/claude/addon.env}"
 readonly PROJECTS_DIR=/root/.claude/projects
@@ -18,6 +23,13 @@ CLAUDE_CONTINUE_SESSION=false
 if [[ -r ${ADDON_ENV} ]]; then
     # shellcheck source=/dev/null
     source "${ADDON_ENV}"
+fi
+
+# Called, not exec'd, by the rc files, so exiting here leaves the shell running
+if [[ -z ${TMUX-} ]]; then
+    echo "Plain shell, without Claude Code. Run \`claude\` to start one, or" \
+        "\`tmux attach -t homeassistant\` for the web terminal's session."
+    exit 0
 fi
 
 # Claude names a project's transcript directory after its path, with every

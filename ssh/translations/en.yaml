@@ -43,7 +43,8 @@ configuration:
   share_sessions:
     name: Share sessions
     description: >-
-      Share one terminal session between the web terminal and SSH logins.
+      SSH logins attach to the web terminal's session, Claude Code included.
+      When off, an SSH login gets a plain shell without Claude Code.
   packages:
     name: Extra packages
     description: Alpine packages to install on every start.

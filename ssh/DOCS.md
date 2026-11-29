@@ -221,11 +221,14 @@ However, ZSH might not be your preferred choice. By setting this option to
 
 #### Option: `share_sessions`
 
-By default, the terminal session between the web client and SSH is shared.
-This allows you to pick up where you left your terminal from either of those.
+When set to `true`, an SSH login attaches to the web terminal's tmux session,
+with the Claude Code running there, so you can pick up where you left off from
+either of them. With `claude_autostart_session` on, that session is already
+running when you log in.
 
-This option allows you to disable this behavior by setting it to `false`, which
-effectively sets SSH to behave as it used to be.
+When `false`, an SSH login gets a plain shell of its own, without Claude Code.
+Run `claude` there to start one, or `tmux attach -t homeassistant` to reach the
+web terminal's session after all. Defaults to `false`.
 
 #### Option: `packages`
 
@@ -306,8 +309,8 @@ The name is applied to interactive and `-p` sessions alike, including
 `claude -n "Something else"` always wins.
 
 Sessions running at the same time all carry the same name, e.g. a second tmux
-window, or an SSH login with `share_sessions` disabled. To tell one apart,
-start it with `claude -n "Something else"`.
+window, or a `claude` you start in an SSH login. To tell one apart, start it
+with `claude -n "Something else"`.
 
 ```yaml
 claude_session_name: Home Assistant
@@ -320,10 +323,10 @@ web terminal continues the most recent conversation in `/homeassistant`
 instead of starting a new one. If there is no previous conversation yet, it
 starts fresh.
 
-Only the first automatic start in the web terminal continues. SSH logins
-(with `share_sessions` disabled), additional tmux windows and a `claude` you
-type yourself always start a new conversation, so two Claude processes never
-work on the same conversation. Defaults to `false`.
+Only the first automatic start in the web terminal continues. Additional tmux
+windows and a `claude` you type yourself, such as in an SSH login with
+`share_sessions` disabled, always start a new conversation, so two Claude
+processes never work on the same conversation. Defaults to `false`.
 
 #### Option: `claude_autostart_session`
 
