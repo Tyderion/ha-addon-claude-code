@@ -6,9 +6,10 @@ description:
   renaming an entity or device, moving it to another area, adding or
   removing a label on it, setting an icon, hiding it, or changing an
   entity_id. NOT FOR pausing an automation (automation.turn_off via
-  CallService; a registry disable removes it), disabling an integration
-  (ManageIntegration), or the areas, floors and labels themselves:
-  creating, renaming, changing or deleting one (ManageAreas).
+  CallService; a registry disable removes it), renaming an automation (its
+  alias in the YAML, EditAutomation), disabling an integration
+  (ManageIntegration), or creating, renaming, changing or deleting the
+  areas, floors and labels themselves (ManageAreas).
 ---
 
 # UpdateEntity

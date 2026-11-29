@@ -4,7 +4,9 @@ description:
   Apply YAML changes with ha-reload, and decide when a full restart is
   needed instead. USE WHEN a YAML file was edited, or the user asks to
   reload config or restart Home Assistant; ha-reload hot-reloads, ha core
-  restart only when a reload cannot pick the change up.
+  restart only when a reload cannot pick the change up. NOT FOR applying an
+  edited automation, which ha-automation update reloads on its own
+  (EditAutomation).
 ---
 
 # ReloadConfig
