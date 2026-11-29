@@ -842,8 +842,13 @@ def commit_change(disc, entry_path, old_raw, new_text, ident, expect_ids, want_p
     new_fi = parse_whole(entry_path, new_text)
     new_entries = whole_checks(disc, entry_path, new_fi, expect_ids)
     target = next((e for e in new_entries if e.id == ident), None)
+    had_row = True  # unknown counts as "had one", so a rollback never removes it
     if want_present:
         validate_entry(target, disc.cfg)
+        try:
+            had_row = row_for(ident) is not None
+        except (RuntimeError, OSError, SystemExit):
+            pass
     atomic_write(entry_path, new_text.encode("utf-8"))
     try:
         reload_id(ident)
@@ -851,10 +856,27 @@ def commit_change(disc, entry_path, old_raw, new_text, ident, expect_ids, want_p
     except BaseException as e:
         why = str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}"
         message = restore(entry_path, old_raw, ident, why)
+        if not had_row:
+            message += drop_new_row(ident)
         if isinstance(e, (KeyboardInterrupt, SystemExit)):
             raise
         raise RuntimeError(message) from None
     return new_entries, entity_id, note
+
+
+def drop_new_row(ident):
+    """Remove the registry row a failed create left behind (HA registers the id
+    even when the entry fails to load, and keeps it as an unavailable entity)."""
+    try:
+        row = row_for(ident)
+        if row is None:
+            return ""
+        ha_result(
+            {"type": "config/entity_registry/remove", "entity_id": row["entity_id"]}
+        )
+        return f"; removed the registry entry {row['entity_id']} it had created"
+    except (RuntimeError, OSError, SystemExit) as e:
+        return f" (removing its registry entry failed: {e})"
 
 
 def restore(path, old_raw, ident, error):

@@ -540,6 +540,16 @@ class Create(Base):
         self.assertEqual(before, after)
         # the id was reloaded again after the restore
         self.assertEqual(self.fake.reloads(), [{"id": "will_break"}] * 2)
+        # HA registers a failing new id anyway; the rollback removes that row
+        self.assertIn("removed the registry entry automation.will_break", err)
+        self.assertFalse(
+            any(r["unique_id"] == "will_break" for r in self.fake.registry)
+        )
+
+    def test_failed_delete_keeps_the_registry_entry(self):
+        self.fake.sticky.add("lab_first")
+        self.fails("delete", "lab_first")
+        self.assertTrue(any(r["unique_id"] == "lab_first" for r in self.fake.registry))
 
     def test_failed_confirm_removes_a_file_create_made(self):
         text = "id: will_break\nalias: B\ntriggers: []\nactions: []\n"
