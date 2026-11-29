@@ -132,12 +132,14 @@ ask	ha-service call update.install --entity update.home_assistant_core_update --
 pass	ha-service call light.turn_on --entity light.unsafe_lamp
 # ha-dashboard delete asks; every other ha-dashboard command passes
 ask	ha-dashboard delete my-dash
+ask	ha-dashboard -- delete x
 ask	ha-dashboard get my-dash > /tmp/my-dash.backup.json && ha-dashboard delete my-dash
 pass	ha-dashboard set my-dash /tmp/my-dash.json
 pass	ha-dashboard list
 pass	ha-dashboard update my-dash --title "Delete me later"
 # ha-automation delete asks; every other ha-automation command passes
 ask	ha-automation delete my_automation
+ask	ha-automation -- delete x
 ask	ha-automation delete automation.my_automation
 ask	ha-automation get my_automation > /tmp/my-automation.backup.yaml && ha-automation delete my_automation
 ask	bash -c "ha-automation delete my_automation"

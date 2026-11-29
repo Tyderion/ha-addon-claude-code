@@ -29,6 +29,7 @@ SHARED = (
     "parse_pairs",
     "print_output",
     "run_cli",
+    "top_level_key",
 )
 
 

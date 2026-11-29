@@ -40,9 +40,9 @@ and exits 1. The config directory is /homeassistant, or $HA_CONFIG_DIR.
 """
 
 import argparse
+import bisect
 import json
 import os
-import re
 import sys
 import time
 
@@ -55,6 +55,7 @@ from ha_lib import (
     ha_result,
     print_output,
     run_cli,
+    top_level_key,
 )
 
 CONFIG_DIR = os.environ.get("HA_CONFIG_DIR") or "/homeassistant"
@@ -63,13 +64,6 @@ POLL_SECONDS = 15.0
 POLL_INTERVAL = 0.5
 MODES = ("single", "restart", "queued", "parallel")
 HINT = "run `ha core check` for a full-config check; this tool never runs it"
-# A top-level key as ha-secrets reads secret names: bare, or single- or double-quoted
-TOP_LEVEL_KEY_RE = re.compile(r"""^(?:'([^']+)'|"([^"]+)"|([^\s#'"][^:]*?))\s*:""")
-TAGS = {
-    "!include": "include",
-    "!include_dir_merge_list": "dir_merge_list",
-    "!include_dir_list": "dir_list",
-}
 NAMED_TAGS = ("!include_dir_named", "!include_dir_merge_named")
 SINGULAR = {"trigger": "triggers", "condition": "conditions", "action": "actions"}
 
@@ -87,19 +81,29 @@ class Scan(yaml.SafeLoader):
 
     def __init__(self, stream):
         super().__init__(stream)
-        self.defs = []  # (name, 0-based line)
+        self.defs = []  # (name, character index)
         self.uses = []
+        self.missing = []  # aliases whose anchor is not defined (before them)
+        self.secrets = set()  # names given to !secret
 
     def compose_node(self, parent, index):
         event = self.peek_event()
         if isinstance(event, yaml.AliasEvent):
-            self.uses.append((event.anchor, event.start_mark.line))
+            self.uses.append((event.anchor, event.start_mark.index))
+            if event.anchor not in self.anchors:
+                self.get_event()
+                self.missing.append(event.anchor)
+                return yaml.ScalarNode(
+                    "tag:yaml.org,2002:null", "", event.start_mark, event.end_mark
+                )
         elif event.anchor is not None:
-            self.defs.append((event.anchor, event.start_mark.line))
+            self.defs.append((event.anchor, event.start_mark.index))
         return super().compose_node(parent, index)
 
 
 def _placeholder(loader, suffix, node):
+    if suffix == "secret" and isinstance(node, yaml.ScalarNode):
+        loader.secrets.add(node.value)
     return f"<{suffix}>"
 
 
@@ -116,13 +120,38 @@ def scan_text(text):
     return root, loader.defs, loader.uses, loader
 
 
+class Lines(list):
+    """Lines with their terminators, and the map from YAML marks to them.
+
+    Only \\n ends a line here, but PyYAML marks also count \\x85, U+2028, U+2029
+    and a lone \\r as breaks, so `mark.line` and `mark.column` drift on such
+    text. The mark's character `index` is exact, and is mapped back through
+    the start offset of every \\n-based line.
+    """
+
+    def __init__(self, parts, phantom):
+        super().__init__(parts)
+        # start offset of every line, and of the empty line after a final \\n
+        self.offsets = [0]
+        for part in parts:
+            self.offsets.append(self.offsets[-1] + len(part))
+        if not phantom:
+            self.offsets.pop()
+
+    def line_of(self, mark):
+        return bisect.bisect_right(self.offsets, mark.index) - 1
+
+    def col_of(self, mark):
+        return mark.index - self.offsets[self.line_of(mark)]
+
+
 def split_lines(text):
-    """Lines with their terminators; only \\n ends a line, as in YAML marks."""
+    """Lines with their terminators; only \\n ends a line."""
     parts = text.split("\n")
     lines = [p + "\n" for p in parts[:-1]]
     if parts[-1]:
         lines.append(parts[-1])
-    return lines
+    return Lines(lines, not parts[-1])
 
 
 def indent_of(line):
@@ -140,9 +169,15 @@ def eol_of(text):
 def leaf_end(node, lines):
     """Last line index of a scalar leaf, from its end mark."""
     end = node.end_mark
-    if end.column == 0 or (node.style in ("|", ">") and end.line < len(lines)):
-        return max(end.line - 1, node.start_mark.line)
-    return end.line
+    end_line = lines.line_of(end)
+    start_line = lines.line_of(node.start_mark)
+    # a block scalar's end mark sits at the next line's indentation; at EOF
+    # without a final newline it sits right after the last character instead
+    if lines.col_of(end) == 0 or (
+        node.style in ("|", ">") and not lines[end_line][: lines.col_of(end)].strip()
+    ):
+        return max(end_line - 1, start_line)
+    return end_line
 
 
 def content_end(node, floor, lines):
@@ -151,7 +186,7 @@ def content_end(node, floor, lines):
     stack, seen = [node], set()
     while stack:
         n = stack.pop()
-        if id(n) in seen or n.start_mark.line < floor:
+        if id(n) in seen or lines.line_of(n.start_mark) < floor:
             continue
         seen.add(id(n))
         if isinstance(n, yaml.MappingNode):
@@ -162,24 +197,6 @@ def content_end(node, floor, lines):
         else:
             best = max(best, leaf_end(n, lines))
     return best
-
-
-def walk_tags(node, tag):
-    """Every scalar under `node` (aliases followed) with the given tag."""
-    stack, seen, found = [node], set(), []
-    while stack:
-        n = stack.pop()
-        if id(n) in seen:
-            continue
-        seen.add(id(n))
-        if isinstance(n, yaml.MappingNode):
-            for k, v in n.value:
-                stack += [k, v]
-        elif isinstance(n, yaml.SequenceNode):
-            stack += n.value
-        elif n.tag == tag:
-            found.append(n.value)
-    return found
 
 
 def read_bytes(path):
@@ -207,7 +224,6 @@ class Entry:
         self.dash_col = 0
         self.dash_line = 0
         self.content_end = 0
-        self.defs = []
         self.uses = []  # (name, defined_in_entry_or_None)
         for k, v in node.value:
             if isinstance(k, yaml.ScalarNode) and k.value == "id":
@@ -217,10 +233,6 @@ class Entry:
     @property
     def path(self):
         return self.fi.path
-
-    @property
-    def writable(self):
-        return self.source["writable"] and self.index is not None
 
     def lines(self):
         return "".join(self.fi.lines[self.first : self.last + 1])
@@ -236,41 +248,76 @@ class FileInfo:
         self.path = path
         self.raw = raw
         self.text = decode(raw, path)
+        # a UTF-8 BOM is not part of the YAML: columns count without it
+        self.bom = "\ufeff" if self.text.startswith("\ufeff") else ""
+        self.text = self.text[len(self.bom) :]
         self.lines = split_lines(self.text)
         self.error = None
         self.root = None
         self.defs = self.uses = []
         self.loader = None
-        self.inline = False
         try:
-            self.root, self.defs, self.uses, self.loader = scan_text(self.text)
+            self.root, defs, uses, self.loader = scan_text(self.text)
         except yaml.YAMLError as e:
             self.error = " ".join(str(e).split())
+            return
+        self.defs = [(n, self.line_at(i)) for n, i in defs]
+        self.uses = [(n, self.line_at(i)) for n, i in uses]
+        if self.loader.missing:
+            found = self.entries({"writable": True})
+            parts = []
+            for name in dict.fromkeys(self.loader.missing):
+                users = [e.label() for e in found if any(n == name for n, _ in e.uses)]
+                parts.append(
+                    f"&{name} is no longer defined"
+                    + (f"; used by {', '.join(users)}" if users else "")
+                )
+            self.error = "; ".join(parts)
+            self.root = None
 
-    def entries(self, source):
-        """Entries of a list file (or the single entry of a mapping file)."""
-        if self.root is None:
+    def line_at(self, index):
+        """The \\n-based line a character index falls on."""
+        return bisect.bisect_right(self.lines.offsets, index) - 1
+
+    @property
+    def splicable(self):
+        """Whether entries can be added to or removed from this file's text."""
+        root = self.root
+        return root is None or (
+            isinstance(root, yaml.SequenceNode) and not (root.flow_style and root.value)
+        )
+
+    def entries(self, source, root=None, read_only=False):
+        """Entries of a list file (or the single entry of a mapping file).
+
+        `root` is a node inside the file (an inline automation key); `read_only`
+        keeps a list's entries from being spliced.
+        """
+        passed = root is not None
+        root = root or self.root
+        if root is None:
             return []
-        if isinstance(self.root, yaml.MappingNode):
-            e = Entry(self, self.root, None, source)
-            e.first = self.root.start_mark.line if self.inline else 0
-            e.end = e.last = content_end(
-                self.root, self.root.start_mark.line, self.lines
-            )
+        if isinstance(root, yaml.MappingNode):
+            e = Entry(self, root, None, source)
+            head = self.lines.line_of(root.start_mark)
+            e.first = head if passed else 0
+            e.end = e.last = content_end(root, head, self.lines)
             self.annotate([e])
             return [e]
-        if not isinstance(self.root, yaml.SequenceNode):
+        if not isinstance(root, yaml.SequenceNode):
             return []
         mappings = [
-            (i, n)
-            for i, n in enumerate(self.root.value)
-            if isinstance(n, yaml.MappingNode)
+            (i, n) for i, n in enumerate(root.value) if isinstance(n, yaml.MappingNode)
         ]
-        if self.root.flow_style:
+        if read_only or root.flow_style:
             found = []
             for _i, n in mappings:
                 e = Entry(self, n, None, source)
-                e.first, e.last = n.start_mark.line, n.end_mark.line
+                head = self.lines.line_of(n.start_mark)
+                e.first = head if root.flow_style else self.dash_of(n)[0]
+                e.last = last_nonblank(
+                    self.lines, e.first, content_end(n, head, self.lines)
+                )
                 e.end = e.last
                 found.append(e)
             self.annotate(found)
@@ -299,7 +346,8 @@ class FileInfo:
 
     def dash_of(self, item):
         """(line, column) of the `-` that opens a list item."""
-        line, col = item.start_mark.line, item.start_mark.column
+        line = self.lines.line_of(item.start_mark)
+        col = self.lines.col_of(item.start_mark)
         before = self.lines[line][:col]
         if before.strip() == "-" or before.strip().endswith("-"):
             return line, before.rindex("-")
@@ -314,7 +362,7 @@ class FileInfo:
         return line, max(col - 2, 0)
 
     def annotate(self, entries):
-        """Record each entry's anchor definitions and its uses of others' anchors."""
+        """Record each entry's uses of anchors, with the entry that defines each."""
 
         def owner(line):
             for e in entries:
@@ -322,10 +370,6 @@ class FileInfo:
                     return e
             return None
 
-        for name, line in self.defs:
-            e = owner(line)
-            if e:
-                e.defs.append(name)
         for name, line in self.uses:
             e = owner(line)
             if not e:
@@ -365,8 +409,10 @@ class Discovery:
         self.sources = []
         self.entries = []
         self.warnings = []
+        self.packages = False
         self.files = {}
-        self.dirs = []  # (abs dir, kind)
+        # every file seen: None when a create or delete may write it, else why not
+        self.targets = {}
 
     def load(self, path):
         if path not in self.files:
@@ -396,6 +442,7 @@ class Discovery:
                     isinstance(pk, yaml.ScalarNode) and pk.value == "packages"
                     for pk, _ in v.value
                 ):
+                    self.packages = True
                     self.warn(
                         "homeassistant: packages is set; packages can carry "
                         "automations too, and v1 does not read them"
@@ -418,6 +465,12 @@ class Discovery:
         self.sources.append(src)
         return src
 
+    def read_only(self, path, src):
+        return (
+            f"{path} is a read-only source ({src['key']}: {src.get('tag') or 'inline'}); "
+            "v1 writes to `!include` files and `!include_dir_merge_list` directories"
+        )
+
     def automation_key(self, cfg, key, node):
         if isinstance(node, yaml.ScalarNode):
             tag = node.tag
@@ -434,13 +487,9 @@ class Discovery:
                 self.include_dir(key, tag, self.path_of(node.value))
             return
         src = self.new_source(key, None, cfg.path, "inline", False)
-        if isinstance(node, yaml.SequenceNode) or isinstance(node, yaml.MappingNode):
-            part = FileInfo.__new__(FileInfo)
-            part.__dict__.update(cfg.__dict__)
-            part.root, part.inline = node, True
-            if isinstance(node, yaml.SequenceNode):
-                node.flow_style = True  # never spliced from configuration.yaml
-            self.add(src, part.entries(src))
+        self.targets[cfg.path] = self.read_only(cfg.path, src)
+        if isinstance(node, (yaml.SequenceNode, yaml.MappingNode)):
+            self.add(src, cfg.entries(src, node, read_only=True))
         else:
             self.warn(f"`{key}` has a value this tool does not read")
 
@@ -461,47 +510,61 @@ class Discovery:
         except FileNotFoundError:
             src["error"] = "missing"
             src["writable"] = False
+            self.targets[path] = f"{path} is a read-only source; missing"
             self.warn(f"`{key}: {tag}` points at {path}, which does not exist")
             return
-        if fi.error:
-            src["error"] = explain(fi)
+        except (OSError, RuntimeError) as e:
+            src["error"] = f"cannot be read: {e}"
             src["writable"] = False
-            self.warn(f"{path} does not parse: {explain(fi)}")
+            self.targets[path] = f"{path} is a read-only source; it cannot be read: {e}"
+            self.warn(f"{path} cannot be read: {e}")
             return
-        if isinstance(fi.root, yaml.MappingNode):
-            src["writable"] = False  # a single automation, read-only
-        elif fi.root is not None and (
-            not isinstance(fi.root, yaml.SequenceNode) or fi.root.flow_style
-        ):
-            if not (isinstance(fi.root, yaml.SequenceNode) and not fi.root.value):
-                src["writable"] = False
+        if fi.error:
+            src["error"] = fi.error
+            src["writable"] = False
+            self.targets[path] = f"{path} is a read-only source; {fi.error}"
+            self.warn(f"{path} does not parse: {fi.error}")
+            return
+        src["writable"] = fi.splicable
+        self.targets[path] = None if fi.splicable else self.read_only(path, src)
         self.add(src, fi.entries(src))
 
     def include_dir(self, key, tag, path):
-        kind = TAGS[tag]
-        writable = kind == "dir_merge_list"
+        writable = tag == "!include_dir_merge_list"
         src = self.new_source(key, tag, path, "directory", writable)
-        src["dir_kind"] = kind
         src["files"] = []
-        self.dirs.append((os.path.abspath(path), kind))
         if not os.path.isdir(path):
             src["error"] = "missing"
             self.warn(f"`{key}: {tag}` points at {path}, which is not a directory")
             return
         files, ignored = dir_files(path)
         for p, why in ignored:
+            self.targets[p] = f"{p}: ignored by Home Assistant under {tag} ({why})"
             self.warn(f"{p}: ignored by Home Assistant under {tag} ({why})")
             src["files"].append({"file": p, "entries": 0, "ignored": why})
         for p in files:
-            fi = self.load(p)
             row = {"file": p, "entries": 0}
             src["files"].append(row)
-            if fi.error:
-                row["error"] = explain(fi)
-                self.warn(f"{p} does not parse: {explain(fi)}")
+            try:
+                fi = self.load(p)
+            except (OSError, RuntimeError) as e:
+                row["error"] = f"cannot be read: {e}"
+                self.targets[p] = f"{p} cannot be read: {e}"
+                self.warn(f"{p} cannot be read: {e}")
                 continue
-            if kind == "dir_merge_list":
+            self.targets[p] = (
+                f"{p} exists but Home Assistant does not read automations from it "
+                "(see `ha-automation files`)"
+                if writable
+                else f"{p} is under an `!include_dir_list` directory, which is read-only in v1"
+            )
+            if fi.error:
+                row["error"] = fi.error
+                self.warn(f"{p} does not parse: {fi.error}")
+                continue
+            if writable:
                 if fi.root is None:
+                    self.targets[p] = None
                     continue
                 if not isinstance(fi.root, yaml.SequenceNode):
                     row["ignored"] = "top level is not a list"
@@ -511,9 +574,7 @@ class Discovery:
                     )
                     continue
                 entries = fi.entries(src)
-                if fi.root.flow_style and fi.root.value:
-                    for e in entries:
-                        e.index = None  # flow list: not spliced
+                self.targets[p] = None if fi.splicable else self.read_only(p, src)
             else:
                 if fi.root is None:
                     continue
@@ -541,6 +602,19 @@ class Discovery:
         return [e for e in self.entries if e.id == ident]
 
 
+def skip_reason(name):
+    """Why Home Assistant skips a file of this name in an include directory, or None."""
+    if name.startswith("."):
+        return "name starts with a dot"
+    if name.endswith(".yml"):
+        return ".yml; only .yaml is read"
+    if not name.endswith(".yaml"):
+        return "not a .yaml file"
+    if name == "secrets.yaml":
+        return "secrets.yaml is never read as automations"
+    return None
+
+
 def dir_files(directory):
     """Files an include directory yields (as HA walks it) and what it ignores."""
     found, ignored = [], []
@@ -551,13 +625,11 @@ def dir_files(directory):
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for name in sorted(names):
             p = os.path.join(root, name)
-            if name.startswith("."):
-                if name.endswith((".yaml", ".yml")):
-                    ignored.append((p, "name starts with a dot"))
-            elif name.endswith(".yml"):
-                ignored.append((p, ".yml; only .yaml is read"))
-            elif name.endswith(".yaml") and name != "secrets.yaml":
+            why = skip_reason(name)
+            if why is None:
                 found.append(p)
+            elif name.endswith((".yaml", ".yml")) and name != "secrets.yaml":
+                ignored.append((p, why))
     return found, ignored
 
 
@@ -568,11 +640,17 @@ def registry():
     return ha_result({"type": "config/entity_registry/list"}) or []
 
 
-def entity_for(ident):
+def row_for(ident):
+    """The entity registry row of the automation with this id, or None."""
     for r in registry():
         if r.get("platform") == "automation" and str(r.get("unique_id")) == ident:
-            return r["entity_id"]
+            return r
     return None
+
+
+def entity_for(ident):
+    row = row_for(ident)
+    return row["entity_id"] if row else None
 
 
 def id_for_entity(entity_id):
@@ -604,10 +682,21 @@ def reload_id(ident):
 
 
 def wait_for(ident, want_present):
-    """Poll until the automation's entity is up (or gone); (entity_id, problem)."""
+    """Poll until the automation's entity is up (or gone): (entity_id, note).
+
+    A registry-disabled automation has no state, so it counts as present as soon
+    as its row exists, with a note saying the state could not be confirmed.
+    RuntimeError at the deadline.
+    """
     deadline = time.monotonic() + POLL_SECONDS
     while True:
-        entity_id = entity_for(ident)
+        row = row_for(ident)
+        entity_id = row["entity_id"] if row else None
+        if want_present and row and row.get("disabled_by"):
+            return entity_id, (
+                f"{entity_id} is disabled in the entity registry "
+                f"({row['disabled_by']}), so its state cannot be confirmed"
+            )
         state = state_of(entity_id) if entity_id else None
         if want_present:
             if entity_id and state is not None and state != "unavailable":
@@ -622,7 +711,7 @@ def wait_for(ident, want_present):
                 return entity_id, None
             problem = f"{entity_id} still exists ({state})"
         if time.monotonic() >= deadline:
-            return entity_id, problem
+            raise RuntimeError(problem)
         time.sleep(POLL_INTERVAL)
 
 
@@ -640,9 +729,8 @@ def secret_names(path, cfg):
                 for line in f:
                     if line.startswith((" ", "\t", "#")):
                         continue
-                    m = TOP_LEVEL_KEY_RE.match(line)
-                    if m:
-                        names.add(next(g for g in m.groups() if g is not None))
+                    if name := top_level_key(line):
+                        names.add(name)
         except OSError:
             pass
         if d == cfg or os.path.dirname(d) == d:
@@ -666,17 +754,16 @@ def jsonable(value):
 def validate_entry(entry, cfg):
     """Check one entry locally and with Home Assistant; raise RuntimeError."""
     fi = entry.fi
-    known = secret_names(fi.path, cfg)
-    missing = sorted({n for n in walk_tags(entry.node, "!secret") if n not in known})
+    data = jsonable(fi.loader.construct_object(entry.node, deep=True))
+    missing = sorted(fi.loader.secrets - secret_names(fi.path, cfg))
     if missing:
         raise RuntimeError(
             "secret(s) not in secrets.yaml: "
             + ", ".join(missing)
             + " (names are listed by `ha-secrets keys`)"
         )
-    data = jsonable(fi.loader.construct_object(entry.node, deep=True))
-    if not isinstance(data.get("id"), str) or not data["id"]:
-        raise RuntimeError("the entry needs a string id")
+    if entry.id is None or data.get("id") is None:
+        raise RuntimeError("the entry needs an id (a plain scalar)")
     if "mode" in data and data["mode"] not in MODES:
         raise RuntimeError(
             f"mode must be one of {', '.join(MODES)}, not {data['mode']!r}"
@@ -707,6 +794,7 @@ def validate_entry(entry, cfg):
 
 def atomic_write(path, raw):
     """Write via a same-directory temp name that no include or git picks up."""
+    path = os.path.realpath(path)  # write through a symlinked include file
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
     tmp = os.path.join(directory, f".{os.path.basename(path)}.tmp")
@@ -723,55 +811,10 @@ def atomic_write(path, raw):
 
 def parse_whole(path, text):
     """Parse the file as it would be after a write; RuntimeError names a break."""
-    try:
-        raw = text.encode("utf-8")
-        fi = FileInfo(path, raw)
-    except UnicodeEncodeError:
-        raise RuntimeError("the result is not valid UTF-8") from None
+    fi = FileInfo(path, text.encode("utf-8"))
     if fi.error:
-        raise RuntimeError(f"the result would not parse: {explain(fi)}")
+        raise RuntimeError(f"the result would not parse: {fi.error}")
     return fi
-
-
-def explain(fi):
-    """The parse error of `fi`, naming the entries that use a vanished anchor."""
-    m = re.search(r"found undefined alias '?\"?([^'\"\s]+)", fi.error)
-    if not m:
-        return fi.error
-    name = m.group(1)
-    try:
-        events = list(yaml.parse(fi.text, Loader=yaml.SafeLoader))
-    except yaml.YAMLError:
-        events = []
-    depth, items, key, expect_key = 0, [], None, True
-    users = []
-    for ev in events:
-        if isinstance(ev, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
-            depth += 1
-            if depth == 2 and isinstance(ev, yaml.MappingStartEvent):
-                items.append({"line": ev.start_mark.line, "id": None})
-                expect_key = True
-        elif isinstance(ev, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
-            depth -= 1
-            if depth == 2:
-                expect_key = True
-        elif isinstance(ev, yaml.ScalarEvent) and depth == 2 and items:
-            if expect_key:
-                key = ev.value
-            elif key == "id":
-                items[-1]["id"] = ev.value
-            expect_key = not expect_key
-        elif isinstance(ev, yaml.AliasEvent):
-            if ev.anchor == name and items:
-                users.append(items[-1])
-            if depth == 2:
-                expect_key = not expect_key
-    names = ", ".join(
-        f'"{u["id"]}"' if u["id"] else f"the entry at line {u['line'] + 1}"
-        for u in users
-    )
-    suffix = f"; used by {names}" if names else ""
-    return f"{fi.error} (anchor &{name} is no longer defined{suffix})"
 
 
 def whole_checks(disc, entry_path, new_fi, expect_ids):
@@ -794,18 +837,6 @@ def whole_checks(disc, entry_path, new_fi, expect_ids):
     return new_entries
 
 
-def other_uses(entry):
-    """(anchor, entry) pairs: entries of the file that use an anchor `entry` defines."""
-    users = []
-    for e in entry.fi.entries(entry.source):
-        if e.index == entry.index:
-            continue
-        for name, origin in e.uses:
-            if origin is not None and origin.index == entry.index:
-                users.append((name, e))
-    return users
-
-
 def commit_change(disc, entry_path, old_raw, new_text, ident, expect_ids, want_present):
     """Write `new_text`, reload `ident`, confirm; undo from memory on failure."""
     new_fi = parse_whole(entry_path, new_text)
@@ -816,12 +847,14 @@ def commit_change(disc, entry_path, old_raw, new_text, ident, expect_ids, want_p
     atomic_write(entry_path, new_text.encode("utf-8"))
     try:
         reload_id(ident)
-        entity_id, problem = wait_for(ident, want_present)
-        if problem:
-            raise RuntimeError(problem)
-    except RuntimeError as e:
-        raise RuntimeError(restore(entry_path, old_raw, ident, str(e))) from None
-    return new_entries, entity_id
+        entity_id, note = wait_for(ident, want_present)
+    except BaseException as e:
+        why = str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}"
+        message = restore(entry_path, old_raw, ident, why)
+        if isinstance(e, (KeyboardInterrupt, SystemExit)):
+            raise
+        raise RuntimeError(message) from None
+    return new_entries, entity_id, note
 
 
 def restore(path, old_raw, ident, error):
@@ -837,7 +870,7 @@ def restore(path, old_raw, ident, error):
     note = ""
     try:
         reload_id(ident)
-    except RuntimeError as e:
+    except (RuntimeError, OSError) as e:
         note = f" (reloading it again failed: {e})"
     return f"{error}; {what}{note}"
 
@@ -867,10 +900,10 @@ def prepare_input(text):
                 "the input must be one automation: a mapping or a one-item list"
             )
         mapping = root.value[0]
-        head = root.start_mark.line
+        head = lines.line_of(root.start_mark)
     elif isinstance(root, yaml.MappingNode):
         mapping = root
-        head = mapping.start_mark.line
+        head = lines.line_of(mapping.start_mark)
     else:
         raise RuntimeError(
             "the input must be one automation: a mapping or a one-item list"
@@ -878,7 +911,7 @@ def prepare_input(text):
     if mapping.flow_style:
         raise RuntimeError("write the automation as a block mapping, not in {...} form")
     comments = [ln.strip() for ln in lines[:head] if ln.strip().startswith("#")]
-    first, col = mapping.start_mark.line, mapping.start_mark.column
+    first, col = lines.line_of(mapping.start_mark), lines.col_of(mapping.start_mark)
     body = []
     for i, ln in enumerate(lines[first:]):
         raw = ln.rstrip("\r\n")
@@ -892,14 +925,7 @@ def prepare_input(text):
             raise RuntimeError("the input is indented unevenly; re-indent it first")
     while body and is_blank(body[-1]):
         body.pop()
-    body_text = "\n".join(body) + "\n"
-    try:
-        b_root, _, _, _ = scan_text(body_text)
-    except yaml.YAMLError as e:
-        raise RuntimeError(
-            f"the input does not parse: {' '.join(str(e).split())}"
-        ) from None
-    k, v = id_pair(b_root)
+    k, v = id_pair(mapping)
     candidate = None
     if v is not None:
         if not isinstance(v, yaml.ScalarNode) or not v.tag.startswith("tag:yaml"):
@@ -919,9 +945,16 @@ def with_id(body, ident):
     if v is None:
         return [f"id: {quoted}"] + body
     lines = text.split("\n")
+    where = split_lines(text)
     s, e = v.start_mark, v.end_mark
-    line = lines[s.line]
-    lines[s.line] = line[: s.column] + quoted + line[e.column :]
+    n = where.line_of(s)
+    line = lines[n]
+    if s.index == e.index:  # `id:` with no value: the id goes after the colon
+        lines[n] = (
+            line[: where.col_of(s)].rstrip() + " " + quoted + line[where.col_of(e) :]
+        )
+        return lines[:-1]
+    lines[n] = line[: where.col_of(s)] + quoted + line[where.col_of(e) :]
     return lines[:-1]
 
 
@@ -941,31 +974,58 @@ def render_entry(comments, body, dash_col, offset, eol):
 def file_style(fi):
     """(dash column, content offset) of a file's first entry; (0, 2) when empty."""
     for e in fi.entries({"writable": True}):
-        same_line = e.node.start_mark.line == e.dash_line
+        start = e.node.start_mark
+        same_line = fi.lines.line_of(start) == e.dash_line
         return e.dash_col, max(
-            e.node.start_mark.column - e.dash_col, 2
+            fi.lines.col_of(start) - e.dash_col, 2
         ) if same_line else 2
     return 0, 2
+
+
+def ends_in_keep_scalar(fi):
+    """Whether the file's last scalar is a block scalar with a `+` (keep) indicator.
+
+    Its trailing blank lines are content, so a separating blank line would
+    change the value.
+    """
+    last, stack, seen = None, [fi.root], set()
+    while stack:
+        n = stack.pop()
+        if n is None or id(n) in seen:
+            continue
+        seen.add(id(n))
+        if isinstance(n, yaml.MappingNode):
+            for k, v in n.value:
+                stack += [k, v]
+        elif isinstance(n, yaml.SequenceNode):
+            stack += n.value
+        elif last is None or n.end_mark.index > last.end_mark.index:
+            last = n
+    if last is None or last.style not in ("|", ">"):
+        return False
+    start = last.start_mark.index
+    stop = fi.text.find("\n", start)
+    header = fi.text[start : stop if stop >= 0 else len(fi.text)].split("#")[0]
+    return "+" in header
 
 
 def append_text(fi, new_lines, eol):
     """The file's text with `new_lines` after its last entry, one blank line between."""
     if isinstance(fi.root, yaml.SequenceNode) and fi.root.flow_style:
-        if fi.root.value:
-            raise RuntimeError(
-                "the file is a flow-style list ([...]); rewrite it as a block list first"
-            )
         s, e = fi.root.start_mark.index, fi.root.end_mark.index
         after = fi.text[e:]
-        return fi.text[:s] + "".join(new_lines) + ("" if not after.strip() else after)
-    if fi.root is not None and not isinstance(fi.root, yaml.SequenceNode):
-        raise RuntimeError("the file is not a list of automations")
+        return (
+            fi.bom
+            + fi.text[:s]
+            + "".join(new_lines)
+            + ("" if not after.strip() else after)
+        )
     lines = list(fi.lines)
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += eol
-    if lines and not is_blank(lines[-1]):
+    if lines and not is_blank(lines[-1]) and not ends_in_keep_scalar(fi):
         lines.append(eol)
-    return "".join(lines + new_lines)
+    return fi.bom + "".join(lines + new_lines)
 
 
 # --- Locating things ---
@@ -995,54 +1055,37 @@ def find_entry(disc, ident):
 
 def resolve_target(disc, to):
     path = os.path.abspath(os.path.join(disc.cfg, to))
-    hint = (
-        "To register a directory, add `automation split: !include_dir_merge_list "
-        "automations/` to configuration.yaml and create the directory (ask the "
-        "user first, since that edits configuration.yaml)."
-    )
-    for e in disc.entries:
-        if os.path.abspath(e.path) == path:
-            if e.writable:
-                return path
-            raise RuntimeError(
-                f"{path} is a read-only source ({e.source['key']}: "
-                f"{e.source.get('tag') or 'inline'}); v1 writes to `!include` files "
-                "and `!include_dir_merge_list` directories"
-            )
+    if path in disc.targets:
+        if disc.targets[path]:
+            raise RuntimeError(disc.targets[path])
+        return path
     for src in disc.sources:
-        if src["kind"] == "file" and os.path.abspath(src["file"]) == path:
-            if src["writable"]:
-                return path
-            raise RuntimeError(
-                f"{path} is a read-only source; {src.get('error') or ''}".strip()
-            )
-    for d, kind in disc.dirs:
-        if not path.startswith(d + os.sep):
+        d = os.path.abspath(src["file"])
+        if src["kind"] != "directory" or not path.startswith(d + os.sep):
             continue
-        rel = os.path.relpath(path, d).split(os.sep)
-        if kind == "dir_list":
+        if src["tag"] == "!include_dir_list":
             raise RuntimeError(
                 f"{path} is under an `!include_dir_list` directory, which is read-only in v1"
             )
-        if any(part.startswith(".") for part in rel):
-            raise RuntimeError(
-                f"{path}: Home Assistant skips names starting with a dot"
-            )
-        if rel[-1].endswith(".yml"):
-            raise RuntimeError(
-                f"{path}: Home Assistant reads only .yaml files here, not .yml"
-            )
-        if not rel[-1].endswith(".yaml") or rel[-1] == "secrets.yaml":
-            raise RuntimeError(f"{path} must be a new *.yaml file (not secrets.yaml)")
+        rel = os.path.relpath(path, d).split(os.sep)
+        why = (
+            "name starts with a dot"
+            if any(part.startswith(".") for part in rel)
+            else skip_reason(rel[-1])
+        )
+        if why:
+            raise RuntimeError(f"{path}: Home Assistant skips it ({why})")
         if os.path.exists(path):
-            fi = disc.files.get(path)
-            if fi and fi.root is None and not fi.error:
-                return path
             raise RuntimeError(
                 f"{path} exists but Home Assistant does not read automations from it "
                 "(see `ha-automation files`)"
             )
         return path
+    hint = (
+        "To register a directory, add `automation split: !include_dir_merge_list "
+        "automations/` to configuration.yaml and create the directory (ask the "
+        "user first, since that edits configuration.yaml)."
+    )
     raise RuntimeError(f"{path} is outside every automation include. {hint}")
 
 
@@ -1087,8 +1130,49 @@ def cmd_files(args):
 def entity_for_output(ident):
     try:
         return entity_for(ident)
-    except (RuntimeError, SystemExit):
+    except (RuntimeError, OSError, SystemExit):
         return None
+
+
+def dependents(disc, e):
+    """Other entries of the same file whose anchors are defined in entry `e`.
+
+    Entry objects are rebuilt per call, so origins are compared by position.
+    """
+    return [
+        x
+        for x in disc.entries
+        if x.fi is e.fi
+        and x.first != e.first
+        and any(o is not None and o.first == e.first for _, o in x.uses)
+    ]
+
+
+def orphans(disc):
+    """(rows of loaded automations that no discovered entry holds, note).
+
+    A row counts when its platform is automation, its unique_id is in no
+    discovered entry and its entity still has a state. A lookup failure
+    yields a note instead of rows.
+    """
+    if disc.packages:
+        return (
+            [],
+            "orphan check skipped: homeassistant: packages is set and packages are not read",
+        )
+    known = {x.id for x in disc.entries if x.id}
+    try:
+        found = []
+        for r in registry():
+            if r.get("platform") != "automation" or str(r.get("unique_id")) in known:
+                continue
+            if state_of(r["entity_id"]) is not None:
+                found.append(
+                    {"id": str(r.get("unique_id")), "entity_id": r["entity_id"]}
+                )
+    except (RuntimeError, OSError, SystemExit) as err:
+        return [], f"orphan check failed: {err}"
+    return found, None
 
 
 def cmd_get(args):
@@ -1102,6 +1186,10 @@ def cmd_get(args):
             f'&{n} (defined in "{o.label()}")' for n, o in dict(used).items()
         )
         note = f" (uses anchors from other entries: {parts})"
+    users = [x.label() for x in dependents(disc, e)]
+    if users:
+        note += f" (defines anchors used by: {', '.join(users)})"
+    text = e.lines()
     if args.format == "json":
         print_output(
             {
@@ -1112,14 +1200,14 @@ def cmd_get(args):
                 "file": e.path,
                 "first_line": e.first + 1,
                 "last_line": e.last + 1,
-                "yaml": "".join(e.fi.lines[e.first : e.last + 1]),
+                "used_by": users,
+                "yaml": text,
             },
             "json",
         )
         return
     header = f"# ha-automation: {e.path}:{e.first + 1}-{e.last + 1}{note}"
     print(header)
-    text = "".join(e.fi.lines[e.first : e.last + 1])
     print(text, end="" if text.endswith("\n") else "\n")
 
 
@@ -1130,26 +1218,20 @@ def cmd_create(args):
         comments, body, candidate = prepare_input(f.read())
     ident = pick_id(disc, candidate)
     body = with_id(body, ident)
-    if os.path.exists(path):
-        old_raw = read_bytes(path)
-        fi = disc.files.get(path) or FileInfo(path, old_raw)
-        if fi.error:
-            raise RuntimeError(f"{path} does not parse: {fi.error}")
-        known = [e.id for e in fi.entries({"writable": True})]
+    fi = disc.files.get(path)
+    if fi:
+        old_raw = fi.raw
     else:
-        old_raw, fi, known = None, FileInfo(path, b""), []
+        old_raw, fi = None, FileInfo(path, b"")
+    known = [e.id for e in fi.entries({"writable": True})]
     eol = eol_of(fi.text)
     dash_col, offset = file_style(fi)
     new_lines = render_entry(comments, body, dash_col, offset, eol)
     new_text = append_text(fi, new_lines, eol)
-    _, entity_id = commit_change(
+    new_entries, entity_id, note = commit_change(
         disc, path, old_raw, new_text, ident, known + [ident], True
     )
-    created = next(
-        e
-        for e in parse_whole(path, new_text).entries({"writable": True})
-        if e.id == ident
-    )
+    created = next(e for e in new_entries if e.id == ident)
     print_output(
         {
             "id": ident,
@@ -1157,6 +1239,7 @@ def cmd_create(args):
             "file": path,
             "first_line": created.first + 1,
             "last_line": created.last + 1,
+            **({"note": note} if note else {}),
             "hint": HINT,
         },
         args.format,
@@ -1167,22 +1250,54 @@ def cmd_update(args):
     disc = discover()
     ident = resolve_ident(args.ident)
     e = find_entry(disc, ident)
+    deps = [x for x in dependents(disc, e) if x.id]
     validate_entry(e, disc.cfg)
-    try:
-        reload_id(ident)
-        entity_id, problem = wait_for(ident, True)
-    except RuntimeError as err:
-        raise RuntimeError(f"{err}; the file is left as you edited it") from None
-    if problem:
-        raise RuntimeError(f"{problem}; the file is left as you edited it")
+    for x in deps:
+        try:
+            validate_entry(x, disc.cfg)
+        except RuntimeError as err:
+            raise RuntimeError(
+                f"{x.id}, which uses an anchor of {ident}: {err}; "
+                "the file is left as you edited it"
+            ) from None
+    notes = []
+    for target in [e] + deps:
+        try:
+            reload_id(target.id)
+            entity_id, note = wait_for(target.id, True)
+        except RuntimeError as err:
+            who = (
+                "" if target is e else f"{target.id}, which uses an anchor of {ident}: "
+            )
+            raise RuntimeError(
+                f"{who}{err}; the file is left as you edited it"
+            ) from None
+        if target is e:
+            main_entity = entity_id
+        if note:
+            notes.append(note)
+    lost, orphan_note = orphans(disc)
+    if orphan_note:
+        notes.append(orphan_note)
     print_output(
         {
             "id": ident,
-            "entity_id": entity_id,
+            "entity_id": main_entity,
             "file": e.path,
             "first_line": e.first + 1,
             "last_line": e.last + 1,
             "reloaded": ident,
+            **({"also_reloaded": [x.id for x in deps]} if deps else {}),
+            **(
+                {
+                    "orphaned": lost,
+                    "orphaned_hint": "these automations are loaded but no longer "
+                    "in any file; an id changed in place leaves the old one behind",
+                }
+                if lost
+                else {}
+            ),
+            **({"note": "; ".join(notes)} if notes else {}),
             "hint": HINT,
         },
         args.format,
@@ -1193,21 +1308,12 @@ def cmd_delete(args):
     disc = discover()
     ident = resolve_ident(args.ident)
     e = find_entry(disc, ident)
-    if not e.writable:
-        raise RuntimeError(
-            f"{e.path} is a read-only source ({e.source['key']}); v1 deletes only from "
-            "`!include` files and `!include_dir_merge_list` directories"
-        )
-    users = other_uses(e)
-    if users:
-        names = ", ".join(sorted({f'"{u.label()}" (&{n})' for n, u in users}))
-        raise RuntimeError(
-            f"refusing to delete: it defines anchors other entries still use: {names}"
-        )
+    if disc.targets[e.path]:
+        raise RuntimeError(disc.targets[e.path])
     entity_id = entity_for(ident)
     old_raw = e.fi.raw
     lines = e.fi.lines
-    new_text = "".join(lines[: e.first] + lines[e.end + 1 :])
+    new_text = e.fi.bom + "".join(lines[: e.first] + lines[e.end + 1 :])
     known = [x.id for x in e.fi.entries({"writable": True}) if x.index != e.index]
     commit_change(disc, e.path, old_raw, new_text, ident, known, False)
     removed = False

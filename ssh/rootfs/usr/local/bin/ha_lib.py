@@ -24,6 +24,7 @@ import atexit
 import base64
 import json
 import os
+import re
 import socket
 import struct
 import sys
@@ -33,6 +34,8 @@ import urllib.request
 
 import yaml
 
+# A top-level key as written by hand: bare, or single- or double-quoted
+_TOP_LEVEL_KEY_RE = re.compile(r"""^(?:'([^']+)'|"([^"]+)"|([^\s#'"][^:]*?))\s*:""")
 HA_HOST = "localhost"
 HA_PORT = 8123
 TOKEN_FILE = "/homeassistant/.claude/ha_token"
@@ -435,6 +438,12 @@ def run_cli(parser, extra_errors=()):
             file=sys.stderr,
         )
         sys.exit(1)
+
+
+def top_level_key(line: str):
+    """The top-level YAML key on this line, or None."""
+    m = _TOP_LEVEL_KEY_RE.match(line)
+    return next(g for g in m.groups() if g is not None) if m else None
 
 
 def json_or_str(value: str):

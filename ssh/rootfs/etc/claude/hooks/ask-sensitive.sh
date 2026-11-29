@@ -506,7 +506,19 @@ while IFS= read -r segment; do
     for ((i = 0; i < ${#words[@]}; i++)); do
         tool=${words[i]##*/}
         tool_help "${i}" && continue
-        case "${tool%.py} ${words[i + 1]-}" in
+        # The verb is the first word after the tool that is not `--`, since
+        # argparse skips a bare `--` before the subcommand
+        verb=''
+        if [[ ${tool%.py} == ha-* ]]; then
+            for ((k = i + 1; k < ${#words[@]}; k++)); do
+                [[ ${words[k]} == -- ]] && continue
+                verb=${words[k]}
+                break
+            done
+        else
+            verb=${words[i + 1]-}
+        fi
+        case "${tool%.py} ${verb}" in
             'ha-entities rename')
                 reason="Changing an entity_id breaks every automation, script and dashboard that still uses the old one."
                 ;;

@@ -50,12 +50,11 @@ from ha_lib import (
     parse_pairs,
     print_output,
     run_cli,
+    top_level_key,
 )
 
 SECRETS_FILE = "/homeassistant/secrets.yaml"
 KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-# A top-level key as written by hand: bare, or single- or double-quoted
-TOP_LEVEL_KEY_RE = re.compile(r"""^(?:'([^']+)'|"([^"]+)"|([^\s#'"][^:]*?))\s*:""")
 # Words YAML 1.1 reads as booleans or null, so a key named like this would
 # not compare equal to an existing unquoted one
 YAML_WORDS = {"yes", "no", "on", "off", "true", "false", "null", "y", "n", "~"}
@@ -92,10 +91,10 @@ def comments(text):
         if line.startswith("#"):
             block.append(line.lstrip("#").strip())
             continue
-        if m := TOP_LEVEL_KEY_RE.match(line):
+        if name := top_level_key(line):
             text_block = " ".join(part for part in block if part)
             if text_block:
-                found[next(g for g in m.groups() if g is not None)] = text_block
+                found[name] = text_block
         if not line.startswith((" ", "\t")):
             block = []
     return found

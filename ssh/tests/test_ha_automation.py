@@ -19,6 +19,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 
+import yaml
 from toolharness import load_tool, run_tool
 
 CONFIGURATION = """\
@@ -174,7 +175,6 @@ class FakeHA:
                 return {"triggers": {"valid": False, "error": self.invalid}}
             return {k: {"valid": True} for k in command if k != "type"}
         if kind == "call_service":
-            self.assertion = (command["domain"], command["service"])
             ident = command["service_data"]["id"]
             if ident in self.ids():
                 self.load(ident)
@@ -263,8 +263,23 @@ class Base(unittest.TestCase):
         self.assertNotEqual(code, 0, "expected a failure")
         return err
 
+    def text(self, *argv):
+        """Stdout of a run of the tool, as printed (text format)."""
+        out = io.StringIO()
+        old = sys.argv
+        sys.argv = ["ha-automation", *argv]
+        try:
+            with redirect_stdout(out):
+                self.tool.main()
+        finally:
+            sys.argv = old
+        return out.getvalue()
+
     def new_input(self, text=NEW_AUTOMATION):
-        path = self.path("input.tmp")
+        """An input file outside the config tree."""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "input.yaml")
         with open(path, "w") as f:
             f.write(text)
         return path
@@ -381,15 +396,7 @@ class Get(Base):
         self.assertNotIn("Floating comment", second["yaml"])
 
     def test_text_form_has_a_header_line_and_the_raw_lines(self):
-        out = io.StringIO()
-        old = sys.argv
-        sys.argv = ["ha-automation", "get", "ui_slug"]
-        try:
-            with redirect_stdout(out):
-                self.tool.main()
-        finally:
-            sys.argv = old
-        first, rest = out.getvalue().split("\n", 1)
+        first, rest = self.text("get", "ui_slug").split("\n", 1)
         self.assertEqual(
             first,
             f"# ha-automation: {self.path('automations.yaml')}:10-16",
@@ -397,15 +404,7 @@ class Get(Base):
         self.assertTrue(rest.startswith("- id: ui_slug\n"))
 
     def test_get_names_anchors_used_from_other_entries(self):
-        out = io.StringIO()
-        old = sys.argv
-        sys.argv = ["ha-automation", "get", "lab_second"]
-        try:
-            with redirect_stdout(out):
-                self.tool.main()
-        finally:
-            sys.argv = old
-        header = out.getvalue().split("\n", 1)[0]
+        header = self.text("get", "lab_second").split("\n", 1)[0]
         self.assertIn("&notify", header)
         self.assertIn("lab_first", header)
 
@@ -428,8 +427,6 @@ class Create(Base):
         before = self.snapshot()
         out = self.ok("create", self.new_input(), "--to", "automations_lab.yaml")
         after = self.snapshot()
-        before.pop("input.tmp", None)
-        after.pop("input.tmp", None)
         changed = {k for k in after if after[k] != before.get(k)}
         self.assertEqual(changed, {"automations_lab.yaml"})
         old, new = before["automations_lab.yaml"], after["automations_lab.yaml"]
@@ -477,9 +474,7 @@ class Create(Base):
         text = "id: lab_first\nalias: Dup\ntriggers: []\nactions: []\n"
         err = self.fails("create", self.new_input(text), "--to", "automations_lab.yaml")
         self.assertIn("already exists", err)
-        before.pop("input.tmp", None)
         after = self.snapshot()
-        after.pop("input.tmp", None)
         self.assertEqual(before, after)
 
     def test_new_file_in_a_merge_directory_is_a_one_entry_list(self):
@@ -527,9 +522,7 @@ class Create(Base):
             "!include_dir_merge_list",
             self.fails("create", self.new_input(), "--to", "elsewhere.yaml"),
         )
-        before.pop("input.tmp", None)
         after = self.snapshot()
-        after.pop("input.tmp", None)
         self.assertEqual(before, after)
 
     def test_input_that_is_not_one_automation(self):
@@ -544,8 +537,6 @@ class Create(Base):
         self.assertIn("restored the original", err)
         self.assertIn("unavailable", err)
         after = self.snapshot()
-        before.pop("input.tmp", None)
-        after.pop("input.tmp", None)
         self.assertEqual(before, after)
         # the id was reloaded again after the restore
         self.assertEqual(self.fake.reloads(), [{"id": "will_break"}] * 2)
@@ -565,9 +556,7 @@ class Create(Base):
         self.fake.invalid = "bad trigger"
         err = self.fails("create", self.new_input(), "--to", "automations_lab.yaml")
         self.assertIn("bad trigger", err)
-        before.pop("input.tmp", None)
         after = self.snapshot()
-        after.pop("input.tmp", None)
         self.assertEqual(before, after)
         self.assertEqual(self.fake.reloads(), [])
 
@@ -762,6 +751,244 @@ class Delete(Base):
         out = self.ok("delete", "never_loaded")
         self.assertFalse(out["registry_entry_removed"])
         self.assertEqual(self.read("automations/two.yaml"), "")
+
+
+def only_automations(text):
+    """A config tree whose only automation source is automations.yaml."""
+    return {
+        "configuration.yaml": "automation: !include automations.yaml\n",
+        "automations.yaml": text,
+        "secrets.yaml": SECRETS,
+    }
+
+
+class Regressions(Base):
+    def test_c1_connection_error_during_confirm_restores_the_file(self):
+        before = self.snapshot()
+
+        def dropped(*a, **k):
+            raise ConnectionResetError("connection reset by peer")
+
+        self.tool.ha_http = dropped
+        err = self.fails("create", self.new_input(), "--to", "automations_lab.yaml")
+        self.assertIn("restored the original", err)
+        self.assertIn("connection reset", err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_c2_symlinked_include_file_stays_a_link(self):
+        self.put("real/a.yaml", "- id: linked\n  alias: L\n")
+        os.symlink(self.path("real/a.yaml"), self.path("automations/a.yaml"))
+        self.ok("create", self.new_input(), "--to", "automations/a.yaml")
+        self.assertTrue(os.path.islink(self.path("automations/a.yaml")))
+        self.assertIn("alias: New one", self.read("real/a.yaml"))
+        self.assertEqual(
+            sorted(os.listdir(self.path("automations"))), ["a.yaml", "one.yaml"]
+        )
+
+    def test_c3_get_on_inline_entries_stops_at_the_entry(self):
+        self.put(
+            "configuration.yaml",
+            "automation:\n  - id: a\n    alias: A\n  - id: b\n    alias: B\n\n"
+            "# Scripts\nscript: !include scripts.yaml\n",
+        )
+        self.assertEqual(self.ok("get", "a")["yaml"], "  - id: a\n    alias: A\n")
+        self.assertEqual(self.ok("get", "b")["yaml"], "  - id: b\n    alias: B\n")
+        self.assertEqual(self.ok("get", "b")["first_line"], 4)
+
+    def test_c4_unquoted_numeric_id_can_be_updated(self):
+        self.put("automations/num.yaml", "- id: 1700000000000\n  alias: N\n")
+        self.fake.sync()
+        out = self.ok("update", "1700000000000")
+        self.assertEqual(out["id"], "1700000000000")
+
+    def test_c5_registry_disabled_automation_is_present_with_a_note(self):
+        self.fake.registry = [
+            {
+                "entity_id": "automation.off",
+                "platform": "automation",
+                "unique_id": "ui_slug",
+                "disabled_by": "user",
+            }
+        ]
+        self.fake.states.clear()
+        self.tool.reload_id = lambda ident: None
+        out = self.ok("update", "ui_slug")
+        self.assertEqual(out["entity_id"], "automation.off")
+        self.assertIn("disabled", out["note"])
+
+    def test_c7_get_json_works_with_home_assistant_unreachable(self):
+        def refuse(*a, **k):
+            raise ConnectionRefusedError("refused")
+
+        self.tool.ha_result = refuse
+        got = self.ok("get", "lab_first")
+        self.assertIsNone(got["entity_id"])
+        self.assertEqual(got["id"], "lab_first")
+
+    def test_c8_create_keeps_a_keep_chomped_scalar_unchanged(self):
+        text = (
+            "- id: k1\n  alias: K\n  actions:\n    - action: x\n"
+            "      data:\n        message: |+\n          keep\n"
+        )
+        self.put("automations.yaml", text)
+        message = lambda: yaml.safe_load(self.read("automations.yaml"))[0]["actions"][
+            0
+        ]["data"]["message"]
+        self.assertEqual(message(), "keep\n")
+        self.ok("create", self.new_input(), "--to", "automations.yaml")
+        self.assertEqual(message(), "keep\n")
+        self.assertTrue(self.read("automations.yaml").startswith(text))
+
+    def test_c10_unreadable_file_does_not_stop_other_commands(self):
+        os.symlink(self.path("nowhere.yaml"), self.path("automations/old.yaml"))
+        self.put("automations/binary.yaml", "")
+        with open(self.path("automations/binary.yaml"), "wb") as f:
+            f.write(b"- id: \xff\xfe\n")
+        out = self.ok("files")
+        split = next(s for s in out["sources"] if s["key"] == "automation split")
+        rows = {os.path.basename(r["file"]): r for r in split["files"]}
+        self.assertIn("error", rows["old.yaml"])
+        self.assertIn("error", rows["binary.yaml"])
+        self.assertTrue(any("old.yaml" in w for w in out["warnings"]))
+        self.assertEqual(self.ok("get", "split_one")["id"], "split_one")
+        self.assertIn(
+            "cannot be read",
+            self.fails("create", self.new_input(), "--to", "automations/old.yaml"),
+        )
+
+    def test_c10_unreadable_include_file(self):
+        self.put("configuration.yaml", "automation: !include automations.yaml\n")
+        os.remove(self.path("automations.yaml"))
+        os.symlink(self.path("nowhere.yaml"), self.path("automations.yaml"))
+        out = self.ok("files")
+        self.assertEqual(out["total_entries"], 0)
+        self.assertIn("error", out["sources"][0])
+
+
+class AnchorDependents(Base):
+    def edit_anchor(self):
+        self.put(
+            "automations_lab.yaml", LAB_FILE.replace("message: hi", "message: bye")
+        )
+
+    def test_c1_update_validates_and_reloads_entries_using_an_edited_anchor(self):
+        self.edit_anchor()
+        out = self.ok("update", "lab_first")
+        self.assertEqual(out["also_reloaded"], ["lab_second"])
+        self.assertEqual(
+            self.fake.reloads(), [{"id": "lab_first"}, {"id": "lab_second"}]
+        )
+        sent = [c for c in self.fake.calls if c.get("type") == "validate_config"]
+        self.assertEqual(len(sent), 2)
+
+    def test_c1_a_failing_dependent_is_reported_and_the_file_left_alone(self):
+        self.edit_anchor()
+        self.fake.unavailable.add("lab_second")
+        before = self.snapshot()
+        err = self.fails("update", "lab_first")
+        self.assertIn("lab_second", err)
+        self.assertIn("left as you edited it", err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_c1_get_on_the_defining_entry_names_its_users(self):
+        header = self.text("get", "lab_first").split("\n", 1)[0]
+        self.assertIn("defines anchors used by: lab_second", header)
+        self.assertEqual(self.ok("get", "lab_first")["used_by"], ["lab_second"])
+        self.assertEqual(self.ok("get", "lab_second")["used_by"], [])
+
+
+class OrphanedIds(Base):
+    def rename(self):
+        self.put("automations.yaml", UI_FILE.replace("id: ui_slug", "id: renamed"))
+
+    def test_c2_id_changed_in_place_reports_the_old_automation_as_orphaned(self):
+        self.rename()
+        out = self.ok("update", "renamed")
+        self.assertEqual([o["id"] for o in out["orphaned"]], ["ui_slug"], out)
+        self.assertEqual(out["orphaned"][0]["entity_id"], "automation.ui_slug")
+        self.assertEqual(self.fake.reloads(), [{"id": "renamed"}])
+
+    def test_c2_no_orphans_when_nothing_was_renamed(self):
+        out = self.ok("update", "ui_slug")
+        self.assertNotIn("orphaned", out)
+
+    def test_c2_check_is_skipped_with_packages(self):
+        self.rename()
+        self.put(
+            "configuration.yaml",
+            CONFIGURATION.replace(
+                "  name: Test", "  name: Test\n  packages: !include_dir_named packages"
+            ),
+        )
+        out = self.ok("update", "renamed")
+        self.assertNotIn("orphaned", out)
+        self.assertIn("orphan check skipped", out["note"])
+
+    def test_c2_lookup_failure_is_a_note_not_a_failure(self):
+        self.rename()
+        real = self.tool.state_of
+
+        def flaky(entity_id):
+            if entity_id == "automation.ui_slug":
+                raise RuntimeError("boom")
+            return real(entity_id)
+
+        self.tool.state_of = flaky
+        out = self.ok("update", "renamed")
+        self.assertNotIn("orphaned", out)
+        self.assertIn("orphan check failed", out["note"])
+
+
+class EdgeInputs(Base):
+    def test_c3_block_scalar_at_eof_without_newline_keeps_its_last_line(self):
+        self.files = {
+            "configuration.yaml": "automation: !include_dir_list automations/\n",
+            "automations/a.yaml": "id: a\nalias: A\ndescription: |\n  line one\n  line two",
+            "secrets.yaml": SECRETS,
+        }
+        for rel, text in self.files.items():
+            self.put(rel, text)
+        self.fake.sync()
+        got = self.ok("get", "a")
+        self.assertIn("line two", got["yaml"])
+        self.assertEqual(got["last_line"], 5)
+
+    def test_c4_empty_id_in_the_input_gets_the_new_id_after_the_colon(self):
+        src = self.new_input("alias: X\nid:\ntriggers: []\nactions: []\n")
+        out = self.ok("create", src, "--to", "automations_lab.yaml")
+        self.assertRegex(out["id"], r"^\d+$")
+        self.assertIn(f'id: "{out["id"]}"\n', self.read("automations_lab.yaml"))
+
+    def test_c5_bom_file_takes_create_and_delete_and_keeps_the_bom(self):
+        original = "\ufeff- id: b1\n  alias: B\n".encode()
+        with open(self.path("automations.yaml"), "wb") as f:
+            f.write(original)
+        self.fake.sync()
+        out = self.ok("create", self.new_input(), "--to", "automations.yaml")
+        with open(self.path("automations.yaml"), "rb") as f:
+            raw = f.read()
+        self.assertTrue(raw.startswith(original))
+        self.assertEqual(len(yaml.safe_load(raw.decode("utf-8-sig"))), 2)
+        self.ok("delete", out["id"])
+        with open(self.path("automations.yaml"), "rb") as f:
+            self.assertTrue(f.read().startswith(b"\xef\xbb\xbf- id: b1"))
+
+
+class LineBreaks(Base):
+    files = only_automations(
+        '- id: u1\n  alias: &x "a\u2028b\u2028c"\n  note: *x\n'
+        "- id: u2\n  alias: Two\n- id: u3\n  alias: Three\n"
+    )
+
+    def test_c6_get_and_delete_survive_unicode_line_breaks(self):
+        self.assertEqual(self.ok("get", "u2")["yaml"], "- id: u2\n  alias: Two\n")
+        self.assertEqual(self.ok("get", "u3")["yaml"], "- id: u3\n  alias: Three\n")
+        self.assertEqual(self.ok("get", "u3")["first_line"], 6)
+        self.ok("delete", "u3")
+        self.assertEqual(self.read("automations.yaml").count("u3"), 0)
+        self.assertIn("- id: u2\n  alias: Two\n", self.read("automations.yaml"))
+        self.ok("delete", "u2")
+        self.assertTrue(self.read("automations.yaml").endswith("*x\n"))
 
 
 if __name__ == "__main__":

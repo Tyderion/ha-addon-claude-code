@@ -38,6 +38,8 @@ All take `--format yaml|json`; `get` prints the entry's own lines unless `--form
 1. `ha-automation get <id>` for the file and line range.
 2. Edit the entry in that file with the Edit tool. It is an exact splice, and the YAML hook parse-checks it.
 3. `ha-automation update <id>` validates the entry as it now stands, reloads just that automation and checks its entity. It takes no file. If a check fails it reports the error and leaves the file as you edited it; fix the entry and run `update` again.
+4. If you edited an anchor (`&name`) that other entries of the file use, `update` also validates and reloads each of those entries and lists them as `also_reloaded`. `get` on the defining entry shows them as "defines anchors used by: ...".
+5. Read `orphaned` in the output. It lists automations that are still loaded but no longer in any file, usually because an `id:` was changed in place. Tell the user; never reload or remove them on your own.
 
 ## Workflow: add an automation
 
@@ -51,19 +53,19 @@ All take `--format yaml|json`; `get` prints the entry's own lines unless `--form
 
 ## Where a new automation goes
 
-- Use `ha-automation` for automations, never a hand-written splice script.
 - A hand-maintained, commented or secret-using automation goes into a file under a `!include_dir_merge_list` directory if `configuration.yaml` has one, never into `automations.yaml`, because the UI wipes its comments. `files` shows the directories.
 - With no such directory include: offer to add the one line and create the directory, asking first, since it edits `configuration.yaml`. The line is `automation split: !include_dir_merge_list automations/` (the label `split` is only a name; use another if the user prefers). Until the user agrees, use an existing non-UI automation file if there is one, else `automations.yaml`, and say that comments there don't survive a UI save.
 - Every file in such a directory is a YAML **list**, named `*.yaml`, with no leading `.`. Home Assistant silently ignores anything else there: a file holding one automation as a mapping, a `.yml` file, a dot-file. `ha-automation files` reports any that break this.
 - Never add a new top-level `automation <label>:` key when a directory include exists.
 - Ids stay stable and unique across all files; a hand-maintained automation gets a descriptive slug id (`porch_light_at_dusk`). An `id` in the input is kept when it is unique; without one the tool assigns a number like the UI does. Ids are always written quoted.
-- Moving an automation is a text move that keeps its `id`.
 
 `create --to` accepts only a file that is already a writable source or a new `*.yaml` path inside a `!include_dir_merge_list` directory. Anything else is refused with the reason.
 
 ## Gotchas
 
 - **Anchors cross entries.** A file can define `&name` in one automation and use `*name` in others. `get` names the anchors an entry uses from elsewhere, because the entry alone does not parse. `delete` refuses to remove an entry whose anchors others still use, naming them; `update` reports the same when an edit removes one.
+- **Never change an `id:` in place.** If an id must change, ask the user first, then `delete` the old id and `create` with the new one, and say that the entity_id, area and labels are lost.
+- **Editing an anchor changes its users.** An entry that defines `&name` and the entries aliasing `*name` all run the new config after `update`; they are validated and reloaded with it, and a failure in one of them is reported like a failure in the edited entry.
 - **`!secret`, `!env_var`, `!input` and `!include` stay tags in the file.** For validation they become placeholders, and secret values are never read or printed. A `!secret` name missing from `secrets.yaml` is refused; `ha-secrets keys` lists the names (ManageSecrets).
 - **A comment belongs to an entry only when it sits directly above its `- id:` with no blank line between.** A comment block at the top of a file followed by a blank line is the file header: `get` doesn't print it and `delete` never removes it.
 - **Reload is per automation.** Never run `ha-reload` or `automation.reload` without an id to apply a change; that restarts every running automation. `ha-automation` already reloaded the one you changed.
