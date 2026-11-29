@@ -661,13 +661,21 @@ def id_for_entity(entity_id):
 
 
 def state_of(entity_id):
+    """The entity's live state, or None when there is no live entity.
+
+    An automation whose config is gone but whose registry row remains shows up
+    as an `unavailable` placeholder with `restored: true` until the row is
+    removed; that is no live entity either (seen on HA 2026.11)."""
     try:
         reply = ha_http("GET", f"/api/states/{entity_id}")
     except RuntimeError as e:
         if getattr(e, "status", None) == 404:
             return None
         raise
-    return (reply or {}).get("state")
+    reply = reply or {}
+    if (reply.get("attributes") or {}).get("restored"):
+        return None
+    return reply.get("state")
 
 
 def reload_id(ident):

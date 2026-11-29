@@ -128,6 +128,7 @@ class FakeHA:
         self.unavailable = set()  # ids whose entity loads unavailable
         self.sticky = set()  # ids that survive a reload without config
         self.invalid = None  # a validate_config error to report
+        self.restored = set()  # entity_ids shown as restored placeholders
         self.sync()
 
     def ids(self):
@@ -179,12 +180,22 @@ class FakeHA:
             if ident in self.ids():
                 self.load(ident)
             elif ident not in self.sticky:
-                self.states.pop(self.entity_id(ident), None)
+                # Like HA: the entity goes, but while its registry row stays
+                # it shows as an unavailable placeholder with restored: true.
+                eid = self.entity_id(ident)
+                if any(r["unique_id"] == ident for r in self.registry):
+                    self.states[eid] = "unavailable"
+                    self.restored.add(eid)
+                else:
+                    self.states.pop(eid, None)
             return None
         if kind == "config/entity_registry/remove":
             self.registry = [
                 r for r in self.registry if r["entity_id"] != command["entity_id"]
             ]
+            if command["entity_id"] in self.restored:
+                self.restored.discard(command["entity_id"])
+                self.states.pop(command["entity_id"], None)
             return None
         raise AssertionError(f"unexpected command {command}")
 
@@ -193,7 +204,12 @@ class FakeHA:
         entity_id = path.rsplit("/", 1)[-1]
         if entity_id not in self.states:
             raise NoSuchState(f"{method} {path} failed: HTTP 404")
-        return {"entity_id": entity_id, "state": self.states[entity_id]}
+        attributes = {"restored": True} if entity_id in self.restored else {}
+        return {
+            "entity_id": entity_id,
+            "state": self.states[entity_id],
+            "attributes": attributes,
+        }
 
     def reloads(self):
         return [
