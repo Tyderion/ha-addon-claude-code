@@ -136,6 +136,20 @@ ask	ha-dashboard get my-dash > /tmp/my-dash.backup.json && ha-dashboard delete m
 pass	ha-dashboard set my-dash /tmp/my-dash.json
 pass	ha-dashboard list
 pass	ha-dashboard update my-dash --title "Delete me later"
+# ha-automation delete asks; every other ha-automation command passes
+ask	ha-automation delete my_automation
+ask	ha-automation delete automation.my_automation
+ask	ha-automation get my_automation > /tmp/my-automation.backup.yaml && ha-automation delete my_automation
+ask	bash -c "ha-automation delete my_automation"
+ask	python3 /usr/local/bin/ha-automation.py delete my_automation
+ask	for a in one two; do ha-automation delete "$a"; done
+pass	ha-automation delete -h
+pass	ha-automation files
+pass	ha-automation get my_automation
+pass	ha-automation get automation.my_automation --format json
+pass	ha-automation create /tmp/new.yaml --to automations/new.yaml
+pass	ha-automation update my_automation
+pass	ha-automation get delete_me_later
 # ha-areas delete asks unless it is a dry run; create, update, show and list pass
 ask	ha-areas delete area Storage
 ask	ha-areas delete label night

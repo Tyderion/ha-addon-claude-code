@@ -43,6 +43,12 @@
 #                 exemption (the tool has none). `set` stays prompt-free,
 #                 since editing dashboards is routine and the skill backs up
 #                 first.
+#   ha-automation delete
+#                 removes the entry from its YAML file and the automation's
+#                 entity registry entry (entity_id, area, labels). No dry-run
+#                 exemption (the tool has none). create, update, get and files
+#                 pass: create and update validate first and put the original
+#                 file back when a check fails.
 #   ha-service --unsafe
 #                 the services ha-service refuses without the flag (Core
 #                 restart/stop, hassio.*, recorder purges, shell_command.*,
@@ -463,7 +469,7 @@ if [[ ${plain} =~ ${ha_word} ]]; then
     done <<< "${loose}"
 fi
 
-[[ ${plain} == *.storage* || ${plain} == *ha-entities* || ${plain} == *ha-integrations* || ${plain} == *ha-secrets* || ${plain} == *ha-service* || ${plain} == *ha-dashboard* || ${plain} == *ha-areas* ]] || exit 0
+[[ ${plain} == *.storage* || ${plain} == *ha-entities* || ${plain} == *ha-integrations* || ${plain} == *ha-secrets* || ${plain} == *ha-service* || ${plain} == *ha-dashboard* || ${plain} == *ha-areas* || ${plain} == *ha-automation* ]] || exit 0
 shopt -s extglob
 bare=$(strip_single_quotes "${cmd}") \
     || ask "This shell command could not be parsed, and it touches .storage, the entity registry, integrations, secrets, services or areas."
@@ -518,6 +524,9 @@ while IFS= read -r segment; do
                 ;;
             'ha-secrets add')
                 ask "This stores a new value in secrets.yaml, which holds your Home Assistant credentials."
+                ;;
+            'ha-automation delete')
+                ask "Deleting an automation removes its entry from the YAML file and its entity registry entry (entity_id, area, labels); only git or a copy of the file brings it back."
                 ;;
             'ha-dashboard delete')
                 ask "Deleting a dashboard removes it and all its cards for good; only a backup taken with ha-dashboard get brings it back."
