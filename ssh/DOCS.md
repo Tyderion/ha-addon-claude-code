@@ -479,7 +479,8 @@ Four hooks ship with the app and are registered automatically in
   without asking. `ha-secrets get` (prints a secret's value),
   `ha-secrets add` (stores a literal value) and any `ha-service` call with
   `--unsafe` (Core restart/stop, `hassio.*`, recorder purges,
-  `shell_command.*`) and `ha-dashboard delete` always ask.
+  `shell_command.*`), `ha-dashboard delete` and `ha-automation delete`
+  always ask.
 - **Tool path rewriting** — Claude reaching for `./ha-entities`,
   `/usr/local/bin/ha-service` or `python3 ha-state.py` has the command
   rewritten to the bare PATH name before it runs. Without this, those forms
@@ -602,6 +603,15 @@ again; skills you add yourself are never touched.
   (`ha-areas`). A rename keeps the old name as an alias, and a delete
   first lists what loses the area, floor or label and asks you.
 - `EditDashboard` — change dashboards, views and cards (`ha-dashboard`).
+- `EditAutomation` — read, add, change and delete automations in the YAML
+  file that holds them, without touching the comments or layout of anything
+  else in it (`ha-automation`). Home Assistant's UI editor rewrites
+  `automations.yaml` and drops every comment in it, so automations you
+  maintain by hand are better in their own files. One line in
+  `configuration.yaml` registers a directory for all of them:
+  `automation split: !include_dir_merge_list automations/`. Every `*.yaml`
+  list file in it is then picked up with no further edit, and Claude offers
+  to add the line (asking first) when your configuration has none.
 - `ReloadConfig` — apply YAML changes, choosing between `ha-reload`
   and `ha core restart` and validating first.
 - `/terminal` — open a plain shell in a second tmux window next to

@@ -111,6 +111,7 @@ to map an alias to one.
 - Changing names, areas, labels, icons, visibility or entity_ids: `ha-entities update` / `rename` (UpdateEntity).
 - Floors and labels, creating or deleting areas: `ha-areas` (ManageAreas).
 - What uses an entity or device: `ha-entities refs` (FindReferences).
+- The YAML behind an automation, and adding, changing or deleting one: `ha-automation get` / `create` / `update` / `delete` (EditAutomation); `ha-entities automations` only lists them.
 - Which device owns an entity: template functions via `ha-template` (TestTemplate).
 - Past states and statistics: `ha-history` (QueryHistory).
 - The integration an entity comes from, its setup and options: `ha-integrations` (ManageIntegration).
