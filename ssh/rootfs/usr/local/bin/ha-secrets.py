@@ -3,7 +3,7 @@
 
 Usage:
   ha-secrets keys [--search TEXT]
-  ha-secrets webhook KEY [--comment TEXT]
+  ha-secrets webhook KEY [--prefix TEXT] [--comment TEXT]
   ha-secrets fire KEY [--data KEY=VALUE ... | --json BODY] [--method M]
   ha-secrets add KEY [VALUE] [--comment TEXT]
   ha-secrets get KEY
@@ -11,7 +11,9 @@ Usage:
 keys     lists the secret names and the comment above each, never a value.
 webhook  generates a random webhook id, appends it as KEY and prints it once,
          so it can be configured in whatever sends to the webhook. Use it in
-         YAML as `webhook_id: !secret KEY`.
+         YAML as `webhook_id: !secret KEY`. --prefix puts readable words in
+         front of the random part, joined by underscores, so the id can be
+         recognised wherever it shows up.
 fire     sends a test request to the webhook stored under KEY, without the
          id ever appearing in the command or the output. Home Assistant
          answers 200 whether or not anything listens on that id, so check
@@ -35,6 +37,7 @@ import os
 import re
 import string
 import sys
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -191,8 +194,26 @@ def run_keys(args):
     print_output({"file": SECRETS_FILE, "keys": entries}, args.format)
 
 
+def id_prefix(text):
+    """Join the words of TEXT with underscores, as plain ASCII that fits a URL."""
+    # Splits accented letters, so dropping non-ASCII marks turns "ü" into "u"
+    folded = re.sub(r"[\u0300-\u036f]", "", unicodedata.normalize("NFKD", text))
+    words = re.findall(r"[^\W_]+", folded)
+    if not words:
+        raise RuntimeError(f"--prefix '{text}' has no letters or digits to use")
+    # Dropping a letter such as "ß" would cut the word in two
+    for word in words:
+        if not word.isascii():
+            raise RuntimeError(
+                f"--prefix word '{word}' needs plain letters a-z or digits"
+            )
+    return "_".join(words) + "_"
+
+
 def run_webhook(args):
     webhook_id = "".join(choice(WEBHOOK_ALPHABET) for _ in range(WEBHOOK_ID_LENGTH))
+    if args.prefix is not None:
+        webhook_id = id_prefix(args.prefix) + webhook_id
     append(args.key, webhook_id, args.comment)
     print_output(
         {
@@ -273,6 +294,11 @@ def main():
         help="Generate a webhook id and store it under KEY",
     )
     p.add_argument("key")
+    p.add_argument(
+        "--prefix",
+        metavar="TEXT",
+        help="Words to start the id with, joined by underscores",
+    )
     p.add_argument("--comment", metavar="TEXT", help="Comment line(s) above it")
     p.set_defaults(func=run_webhook)
 

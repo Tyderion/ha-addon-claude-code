@@ -129,6 +129,34 @@ class Webhook(Secrets):
         b = self.run_ok("webhook", "b")["webhook_id"]
         self.assertNotEqual(a, b)
 
+    def test_prefix_words_lead_the_random_part(self):
+        for key, prefix, start in (
+            ("a", "some usecase", "some_usecase"),
+            ("b", "  X3 reader -- battery/log ", "X3_reader_battery_log"),
+            ("c", "already_joined", "already_joined"),
+            ("d", "Küche Licht", "Kuche_Licht"),
+        ):
+            out = self.run_ok("webhook", key, "--prefix", prefix)
+            self.assertRegex(out["webhook_id"], rf"^{start}_[A-Za-z0-9]{{32}}$")
+            self.assertEqual(out["path"], f"/api/webhook/{out['webhook_id']}")
+            self.assertEqual(yaml.safe_load(self.read())[key], out["webhook_id"])
+
+    def test_prefix_without_letters_or_digits_is_refused(self):
+        for prefix in ("", "   ", "-_/"):
+            # The = form, since argparse takes a bare "-_/" for an option
+            self.assertIn(
+                "no letters or digits",
+                self.run_fail("webhook", "k", f"--prefix={prefix}"),
+            )
+        self.assertEqual(self.read(), SECRETS)
+
+    def test_prefix_with_letters_that_do_not_convert_is_refused(self):
+        for prefix in ("Straße", "Łazienka", "日本 x3"):
+            self.assertIn(
+                "plain letters", self.run_fail("webhook", "k", "--prefix", prefix)
+            )
+        self.assertEqual(self.read(), SECRETS)
+
     def test_existing_key_is_refused_and_file_untouched(self):
         self.assertIn("already exists", self.run_fail("webhook", "ddns_webhook_id"))
         self.assertEqual(self.read(), SECRETS)

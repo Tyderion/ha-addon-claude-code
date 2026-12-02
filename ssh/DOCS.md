@@ -583,7 +583,9 @@ again; skills you add yourself are never touched.
 - `ManageSecrets` — list secret names, generate and store webhook ids, test-fire a
   webhook, add or read a secret (`ha-secrets`), so Claude never has to open
   `secrets.yaml`. Names, new webhook ids and test calls run without asking;
-  a secret's value is only printed or stored after you confirm. For a
+  a secret's value is only printed or stored after you confirm. A webhook id
+  can start with readable words (`--prefix "x3 battery"`), so you recognise it
+  in the sender's config. For a
   password or key Claude should never see, it sends you to `/terminal` to
   run `ha-secrets add <key>`, which asks for the value at a hidden prompt.
 - `CallService` — look up a service's real fields and call it (`ha-service`).

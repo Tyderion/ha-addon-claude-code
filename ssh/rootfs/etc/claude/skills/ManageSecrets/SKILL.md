@@ -28,7 +28,7 @@ rather than writing ad-hoc `ha_lib` scripts or `curl`.
 
 ```bash
 ha-secrets keys [--search TEXT]                     # names and comments, never values
-ha-secrets webhook <key> [--comment TEXT]           # generate an id, store it, print it
+ha-secrets webhook <key> [--prefix TEXT] [--comment TEXT]   # generate an id, store it, print it
 ha-secrets fire <key> [--data K=V ... | --json BODY] [--method POST|PUT]   # exit 1 on 4xx/5xx
 ha-secrets add <key> [value|-] [--comment TEXT]    # asks the user first; no value or - reads stdin; never echoes the value
 ha-secrets get <key>                                # asks the user first
@@ -57,11 +57,16 @@ transcript anyway; store that one with `ha-secrets add <key> <value>`.
 ## Webhooks
 
 ```bash
-ha-secrets webhook x3_reader_webhook_id --comment "X3 battery log, sent by the NAS feed"
+ha-secrets webhook x3_reader_webhook_id --prefix "x3 battery" --comment "X3 battery log, sent by the NAS feed"
 # automation trigger:  webhook_id: !secret x3_reader_webhook_id   then ha-reload
 ha-secrets fire x3_reader_webhook_id --data battery=87
 ha-trace show automation.x3_reader_battery
 ```
+
+Always pass `--prefix` with a word or two for the use case: the id becomes
+`x3_battery_<32 random characters>`, so whoever meets it in the sender's
+config can tell what it is for. The prefix is readable, so put nothing
+secret in it.
 
 The comment says who sends to the webhook; it is what the next session
 sees in `keys`. The output's `path` (`/api/webhook/<id>`) is what the
