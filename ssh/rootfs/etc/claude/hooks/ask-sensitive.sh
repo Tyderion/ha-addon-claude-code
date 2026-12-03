@@ -49,6 +49,8 @@
 #                 exemption (the tool has none). create, update, get and files
 #                 pass: create and update validate first and put the original
 #                 file back when a check fails.
+#   ha-script delete
+#                 the same for a script
 #   ha-service --unsafe
 #                 the services ha-service refuses without the flag (Core
 #                 restart/stop, hassio.*, recorder purges, shell_command.*,
@@ -469,7 +471,7 @@ if [[ ${plain} =~ ${ha_word} ]]; then
     done <<< "${loose}"
 fi
 
-[[ ${plain} == *.storage* || ${plain} == *ha-entities* || ${plain} == *ha-integrations* || ${plain} == *ha-secrets* || ${plain} == *ha-service* || ${plain} == *ha-dashboard* || ${plain} == *ha-areas* || ${plain} == *ha-automation* ]] || exit 0
+[[ ${plain} == *.storage* || ${plain} == *ha-entities* || ${plain} == *ha-integrations* || ${plain} == *ha-secrets* || ${plain} == *ha-service* || ${plain} == *ha-dashboard* || ${plain} == *ha-areas* || ${plain} == *ha-automation* || ${plain} == *ha-script* ]] || exit 0
 shopt -s extglob
 bare=$(strip_single_quotes "${cmd}") \
     || ask "This shell command could not be parsed, and it touches .storage, the entity registry, integrations, secrets, services or areas."
@@ -539,6 +541,9 @@ while IFS= read -r segment; do
                 ;;
             'ha-automation delete')
                 ask "Deleting an automation removes its entry from the YAML file and its entity registry entry (entity_id, area, labels); only git or a copy of the file brings it back."
+                ;;
+            'ha-script delete')
+                ask "Deleting a script removes it from its YAML file and its entity registry entry (entity_id, area, labels); automations and dashboards that call it break, and only git or a copy of the file brings it back."
                 ;;
             'ha-dashboard delete')
                 ask "Deleting a dashboard removes it and all its cards for good; only a backup taken with ha-dashboard get brings it back."

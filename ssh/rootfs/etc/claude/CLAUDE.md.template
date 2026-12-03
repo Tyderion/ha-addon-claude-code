@@ -12,8 +12,8 @@ This is a Home Assistant configuration directory.
 ## Directory Structure
 
 - `configuration.yaml` - Main configuration file
-- `automations.yaml` - Automations made in the UI. The UI editor rewrites this whole file and drops its comments, so hand-maintained automations live elsewhere; `EditAutomation` says where and edits them with `ha-automation`
-- `scripts.yaml` - Script definitions
+- `automations.yaml` - Automations made in the UI. The UI editor rewrites this whole file and drops its comments, so hand-maintained automations live elsewhere; `EditAutomation` says where
+- `scripts.yaml` - Scripts made in the UI, rewritten the same way; `EditScript` says where hand-maintained ones live
 - `scenes.yaml` - Scene definitions
 - `secrets.yaml` - Secret values (API keys, passwords, webhook ids). Never commit or share it; work with it through `ha-secrets`
 - `customize.yaml` - Entity customizations
@@ -27,8 +27,8 @@ Editing a `.yaml` file under `/homeassistant` triggers an automatic parse check 
 
 Hooks guard a few operations, whatever the permission mode:
 
-- **Blocked outright**, so retrying will not help: recursive deletes of a mapped directory, `mkfs`/`dd` onto a device, piping a download into a shell, and shell writes into `.storage`.
-- **Ask the user first**: any other shell command touching `.storage` beyond a plain read, any shell command naming `secrets.yaml`, `ha-secrets get` and `add`, `ha-entities rename`, `ha-integrations delete` and `disable`, `ha-areas delete` (a `--dry-run` of these four does not ask), `ha-automation delete`, any `ha-service` call with `--unsafe`, `ha-dashboard delete`, and every `ha` CLI command except reads (`info`, `logs`, `stats`, `check`, bare listings such as `ha apps`) and a few routine ones (`ha apps start`, `ha backups new`, `ha refresh-updates`).
+- **Blocked outright**, so retrying will not help: recursive deletes of a mapped directory, `mkfs`/`dd` onto a device, piping a download into a shell, and shell writes into `.storage`, and any hand-written write to an automation or script file (shell redirects, `sed -i`, Python, the Write tool). New entries go through `ha-automation create` / `ha-script create`; changes through the Edit tool, then `update`.
+- **Ask the user first**: any other shell command touching `.storage` beyond a plain read, any shell command naming `secrets.yaml`, `ha-secrets get` and `add`, `ha-entities rename`, `ha-integrations delete` and `disable`, `ha-areas delete` (a `--dry-run` of these four does not ask), `ha-automation delete`, `ha-script delete`, any `ha-service` call with `--unsafe`, `ha-dashboard delete`, and every `ha` CLI command except reads (`info`, `logs`, `stats`, `check`, bare listings such as `ha apps`) and a few routine ones (`ha apps start`, `ha backups new`, `ha refresh-updates`).
 
 A blocked command means the job has a tool (`ha-dashboard`, `ha-secrets`, ...) or belongs in the Home Assistant UI; do not work around the guard.
 
@@ -52,7 +52,8 @@ Entities, areas, services, and integrations change without this file changing. *
 | What happened in the past? How long / how often / when last? | `QueryHistory` |
 | Who or what changed X? Was it an automation, a person, the device itself? | `QueryHistory` (`ha-history logbook`) |
 | Something is unavailable or stopped working | `FindEntities get`, then `ManageIntegration` (`list --failing`), then `QueryHistory` for since when |
-| Creating, changing, moving or deleting an automation | `EditAutomation` (`ha-automation`); **never** a hand-written splice script or a global reload |
+| Creating, changing, moving or deleting an automation | `EditAutomation` (`ha-automation`); **never** a global reload |
+| Creating, changing, moving or deleting a script | `EditScript` (`ha-script`) |
 | Why didn't this automation fire, or what did it actually do? | `DebugAutomation` (traces, not YAML guesswork) |
 | Renaming an entity or device, moving it to an area, adding or removing a label, icon, hide/disable, changing an entity_id | `UpdateEntity` (`ha-entities update` / `rename`) |
 | What uses this entity or device? Is it safe to rename, remove or replace? | `FindReferences` (`ha-entities refs`); covers UI dashboards, helpers and device triggers that a grep misses |

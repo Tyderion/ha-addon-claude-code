@@ -21,3 +21,5 @@ ha-secrets fire k	python3 /usr/local/bin/ha-secrets.py fire k
 ha-areas list	./ha-areas list
 ha-automation files	./ha-automation files
 ha-automation get x	python3 /usr/local/bin/ha-automation.py get x
+ha-script files	./ha-script files
+ha-script get x	python3 /usr/local/bin/ha-script.py get x

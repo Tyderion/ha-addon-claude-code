@@ -152,6 +152,23 @@ pass	ha-automation get automation.my_automation --format json
 pass	ha-automation create /tmp/new.yaml --to automations/new.yaml
 pass	ha-automation update my_automation
 pass	ha-automation get delete_me_later
+# ha-script delete asks; every other ha-script command passes
+ask	ha-script delete my_script
+ask	ha-script -- delete x
+ask	ha-script delete script.my_script
+ask	ha-script get my_script > /tmp/my-automation.backup.yaml && ha-script delete my_script
+ask	bash -c "ha-script delete my_script"
+ask	python3 /usr/local/bin/ha-script.py delete my_script
+ask	for a in one two; do ha-script delete "$a"; done
+pass	ha-script delete -h
+pass	ha-script files
+pass	ha-script get my_script
+pass	ha-script get script.my_script --format json
+pass	ha-script create /tmp/new.yaml --to scripts/new.yaml
+pass	ha-script update my_script
+pass	ha-script get delete_me_later
+pass	ha-script move my_script --to scripts/x.yaml
+pass	ha-automation move my_automation --to automations/x.yaml
 # ha-areas delete asks unless it is a dry run; create, update, show and list pass
 ask	ha-areas delete area Storage
 ask	ha-areas delete label night

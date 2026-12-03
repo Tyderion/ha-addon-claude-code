@@ -479,8 +479,15 @@ Four hooks ship with the app and are registered automatically in
   without asking. `ha-secrets get` (prints a secret's value),
   `ha-secrets add` (stores a literal value) and any `ha-service` call with
   `--unsafe` (Core restart/stop, `hassio.*`, recorder purges,
-  `shell_command.*`), `ha-dashboard delete` and `ha-automation delete`
-  always ask.
+  `shell_command.*`), `ha-dashboard delete`, `ha-automation delete` and
+  `ha-script delete` always ask.
+- **Automation and script files** — a `PreToolUse` hook that blocks
+  hand-written writes to the files your `configuration.yaml` reads
+  automations and scripts from: shell redirects, `sed -i`, `cp` onto them,
+  inline Python, and Claude's Write tool. `ha-automation` and `ha-script`
+  validate an entry before it is loaded and put the file back when a check
+  fails. Claude's Edit tool on an existing file is not blocked. The hook
+  reads the usual spellings of a command; it is not a sandbox.
 - **Tool path rewriting** — Claude reaching for `./ha-entities`,
   `/usr/local/bin/ha-service` or `python3 ha-state.py` has the command
   rewritten to the bare PATH name before it runs. Without this, those forms
@@ -605,7 +612,7 @@ again; skills you add yourself are never touched.
   (`ha-areas`). A rename keeps the old name as an alias, and a delete
   first lists what loses the area, floor or label and asks you.
 - `EditDashboard` — change dashboards, views and cards (`ha-dashboard`).
-- `EditAutomation` — read, add, change and delete automations in the YAML
+- `EditAutomation` — read, add, change, move and delete automations in the YAML
   file that holds them, without touching the comments or layout of anything
   else in it (`ha-automation`). Home Assistant's UI editor rewrites
   `automations.yaml` and drops every comment in it, so automations you
@@ -614,6 +621,8 @@ again; skills you add yourself are never touched.
   `automation split: !include_dir_merge_list automations/`. Every `*.yaml`
   list file in it is then picked up with no further edit, and Claude offers
   to add the line (asking first) when your configuration has none.
+- `EditScript` — the same for scripts (`ha-script`); their directory line is
+  `script split: !include_dir_merge_named scripts/`.
 - `ReloadConfig` — apply YAML changes, choosing between `ha-reload`
   and `ha core restart` and validating first.
 - `/terminal` — open a plain shell in a second tmux window next to
