@@ -77,13 +77,6 @@ def slug_problem(ident):
     )
 
 
-def value_of(mapping, name):
-    for k, v in mapping.value:
-        if isinstance(k, yaml.ScalarNode) and k.value == name:
-            return v
-    return None
-
-
 class ScriptKind(ents.MapKind):
     domain = "script"
     tool = "ha-script"
@@ -101,15 +94,10 @@ class ScriptKind(ents.MapKind):
         if not ident.startswith("script."):
             return ident
         try:
-            for r in ents.registry():
-                if r.get("entity_id") == ident and r.get("platform") == "script":
-                    return str(r.get("unique_id"))
+            found = ents.ident_of(ident)
         except (RuntimeError, OSError, SystemExit):
-            pass
-        return ident[len("script.") :]
-
-    def reload_command(self, ident):
-        return {"type": "call_service", "domain": "script", "service": "reload"}
+            found = None
+        return found if found is not None else ident[len("script.") :]
 
     def check_ident(self, ident):
         problem = slug_problem(ident)
@@ -126,8 +114,8 @@ class ScriptKind(ents.MapKind):
             body = (name == "sequence" and not isinstance(v, yaml.MappingNode)) or (
                 name == "use_blueprint"
                 and isinstance(v, yaml.MappingNode)
-                and value_of(v, "path") is not None
-                and value_of(v, "sequence") is None
+                and ents.value_of(v, "path") is not None
+                and ents.value_of(v, "sequence") is None
             )
             if body:
                 raise RuntimeError(
@@ -145,7 +133,7 @@ class ScriptKind(ents.MapKind):
             raise RuntimeError(
                 "the script needs a `sequence:` (or `use_blueprint:` instead)"
             )
-        node = value_of(entry.node, "sequence")
+        node = ents.value_of(entry.node, "sequence")
         if (
             isinstance(node, yaml.ScalarNode)
             and node.tag.startswith("tag:yaml")

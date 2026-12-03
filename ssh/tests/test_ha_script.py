@@ -10,17 +10,13 @@ Standard library plus PyYAML.
 Run: python3 ssh/tests/test_ha_script.py
 """
 
-import io
 import json
 import os
 import re
-import sys
-import tempfile
 import unittest
-from contextlib import redirect_stdout
 
+import entryharness
 import yaml
-from toolharness import load_tool, run_tool
 
 CONFIGURATION = """\
 homeassistant:
@@ -119,10 +115,6 @@ multi_two:
 KEY_RE = re.compile(r"^[\"']?([a-z0-9_]+)[\"']?:\s*(#.*)?$")
 
 
-class NoSuchState(RuntimeError):
-    status = 404
-
-
 class Loader(yaml.SafeLoader):
     """Reads a config file the way HA would, tags becoming plain strings."""
 
@@ -130,20 +122,10 @@ class Loader(yaml.SafeLoader):
 Loader.add_multi_constructor("!", lambda loader, suffix, node: f"<{suffix}>")
 
 
-class FakeHA:
-    """A reload-aware stand-in for ha_lib's connection layer."""
-
-    def __init__(self, root):
-        self.root = root
-        self.registry = []
-        self.states = {}
-        self.calls = []
-        self.unavailable = set()  # object_ids whose entity loads unavailable
-        self.sticky = set()  # object_ids that survive a reload without config
-        self.invalid = None  # a validate_config error to report
-        self.restored = set()  # entity_ids shown as restored placeholders
-        self.extra = set()  # object_ids defined where the fake does not look
-        self.sync()
+class FakeHA(entryharness.FakeHA):
+    domain = "script"
+    live = "off"
+    invalid_key = "actions"
 
     def ids(self):
         found = set(self.extra)
@@ -174,90 +156,20 @@ class FakeHA:
                 return r["entity_id"]
         return "script." + ident
 
-    def load(self, ident):
-        if not any(r["unique_id"] == ident for r in self.registry):
-            self.registry.append(
-                {
-                    "entity_id": "script." + ident,
-                    "platform": "script",
-                    "unique_id": ident,
-                }
-            )
-        self.restored.discard(self.entity_id(ident))
-        self.states[self.entity_id(ident)] = (
-            "unavailable" if ident in self.unavailable else "off"
-        )
-
-    def sync(self):
-        for ident in self.ids():
-            self.load(ident)
-
-    def reload(self):
+    def reload(self, command):
+        assert "service_data" not in command
         present = self.ids()
         for ident in present:
             self.load(ident)
         for r in list(self.registry):
-            ident = r["unique_id"]
-            if ident in present or ident in self.sticky:
-                continue
-            # Like HA: the entity goes, but while its registry row stays it
-            # shows as an unavailable placeholder with restored: true.
-            self.states[r["entity_id"]] = "unavailable"
-            self.restored.add(r["entity_id"])
-
-    def result(self, command):
-        self.calls.append(command)
-        kind = command["type"]
-        if kind == "config/entity_registry/list":
-            return list(self.registry)
-        if kind == "validate_config":
-            if self.invalid:
-                return {"actions": {"valid": False, "error": self.invalid}}
-            return {k: {"valid": True} for k in command if k != "type"}
-        if kind == "call_service":
-            assert command["domain"] == "script" and command["service"] == "reload"
-            assert "service_data" not in command
-            self.reload()
-            return None
-        if kind == "config/entity_registry/remove":
-            self.registry = [
-                r for r in self.registry if r["entity_id"] != command["entity_id"]
-            ]
-            if command["entity_id"] in self.restored:
-                self.restored.discard(command["entity_id"])
-                self.states.pop(command["entity_id"], None)
-            return None
-        raise AssertionError(f"unexpected command {command}")
-
-    def http(self, method, path, body=None, timeout=60.0):
-        self.calls.append({"http": method, "path": path})
-        entity_id = path.rsplit("/", 1)[-1]
-        if entity_id not in self.states:
-            raise NoSuchState(f"{method} {path} failed: HTTP 404")
-        attributes = {"restored": True} if entity_id in self.restored else {}
-        return {
-            "entity_id": entity_id,
-            "state": self.states[entity_id],
-            "attributes": attributes,
-        }
-
-    def reloads(self):
-        return [
-            c
-            for c in self.calls
-            if c.get("type") == "call_service" and c["service"] == "reload"
-        ]
-
-    def removals(self):
-        return [
-            c for c in self.calls if c.get("type") == "config/entity_registry/remove"
-        ]
-
-    def validated(self):
-        return [c for c in self.calls if c.get("type") == "validate_config"]
+            if r["unique_id"] not in present:
+                self.vanish(r["unique_id"])
 
 
-class Base(unittest.TestCase):
+class Base(entryharness.Base):
+    tool_name = "ha-script"
+    fake_class = FakeHA
+    default_input = NEW_SCRIPT
     files = {
         "configuration.yaml": CONFIGURATION,
         "scripts.yaml": UI_FILE,
@@ -266,83 +178,9 @@ class Base(unittest.TestCase):
         "secrets.yaml": SECRETS,
     }
 
-    def setUp(self):
-        self.dir = tempfile.TemporaryDirectory()
-        self.root = self.dir.name
-        for rel, text in self.files.items():
-            self.put(rel, text)
-        self.fake = FakeHA(self.root)
-        self.tool = load_tool(
-            "ha-script", ha_result=self.fake.result, ha_http=self.fake.http
-        )
-        self.tool.CONFIG_DIR = self.root
-        self.tool.POLL_SECONDS = 0
-        self.tool.POLL_INTERVAL = 0
 
-    def tearDown(self):
-        self.dir.cleanup()
-
-    def path(self, rel):
-        return os.path.join(self.root, rel)
-
-    def put(self, rel, text):
-        path = self.path(rel)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(text.encode() if isinstance(text, str) else text)
-
-    def read(self, rel):
-        with open(self.path(rel), "rb") as f:
-            return f.read().decode()
-
-    def snapshot(self):
-        out = {}
-        for base, _, names in os.walk(self.root):
-            for name in names:
-                p = os.path.join(base, name)
-                with open(p, "rb") as f:
-                    out[os.path.relpath(p, self.root)] = f.read()
-        return out
-
-    def run_cmd(self, *argv):
-        return run_tool(self.tool, "ha-script", *argv)
-
-    def ok(self, *argv):
-        code, out, err = self.run_cmd(*argv)
-        self.assertEqual(code, 0, err)
-        return out
-
-    def fails(self, *argv):
-        code, _, err = self.run_cmd(*argv)
-        self.assertNotEqual(code, 0, "expected a failure")
-        return err
-
-    def text(self, *argv):
-        """Stdout of a run of the tool, as printed (text format)."""
-        out = io.StringIO()
-        old = sys.argv
-        sys.argv = ["ha-script", *argv]
-        try:
-            with redirect_stdout(out):
-                self.tool.main()
-        finally:
-            sys.argv = old
-        return out.getvalue()
-
-    def new_input(self, text=NEW_SCRIPT):
-        """An input file outside the config tree."""
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        path = os.path.join(tmp.name, "input.yaml")
-        with open(path, "w") as f:
-            f.write(text)
-        return path
-
-    def changed(self, before):
-        after = self.snapshot()
-        return {k for k in after if after[k] != before.get(k)} | (
-            set(before) - set(after)
-        )
+class Shared(entryharness.SharedTests, Base):
+    pass
 
 
 class Discovery(Base):
@@ -422,15 +260,6 @@ class Discovery(Base):
             sum("not valid script config" in w for w in out["warnings"]), 2
         )
         self.assertEqual(out["total_entries"], 6)
-
-    def test_packages_get_one_warning(self):
-        self.put(
-            "configuration.yaml",
-            "homeassistant:\n  packages: !include_dir_named packages\n"
-            + CONFIGURATION.split("\n", 2)[2],
-        )
-        out = self.ok("files")
-        self.assertEqual(sum("packages" in w for w in out["warnings"]), 1)
 
     def test_ignored_files_in_a_merge_directory_are_named(self):
         self.put("scripts/list.yaml", "- sequence: []\n")
@@ -576,11 +405,6 @@ class Get(Base):
         self.assertEqual(first, f"# ha-script: {self.path('scripts.yaml')}:8-11")
         self.assertTrue(rest.startswith("ui_slug:\n"))
 
-    def test_get_names_anchors_used_from_other_entries(self):
-        header = self.text("get", "lab_second").split("\n", 1)[0]
-        self.assertIn("&notify", header)
-        self.assertIn("lab_first", header)
-
     def test_get_by_entity_id_goes_through_the_registry(self):
         self.fake.registry.append(
             {
@@ -601,16 +425,11 @@ class Get(Base):
         self.fake.registry = []
         self.assertEqual(self.ok("get", "script.fresh_one")["id"], "fresh_one")
 
-    def test_get_never_prints_a_secret_value(self):
-        for argv in (("get", "lab_first"), ("files",)):
-            code, out, err = self.run_cmd(*argv)
-            self.assertNotIn("SUPERSECRETVALUE", json.dumps(out) + err)
-
     def test_get_json_works_with_home_assistant_unreachable(self):
         def refuse(*a, **k):
             raise ConnectionRefusedError("refused")
 
-        self.tool.ha_result = refuse
+        self.tool.ents.ha_result = refuse
         got = self.ok("get", "lab_first")
         self.assertIsNone(got["entity_id"])
         self.assertEqual(got["id"], "lab_first")
@@ -847,6 +666,309 @@ class ObjectIds(Base):
         self.fake.sync()
         self.assertIn("object_id", self.fails("update", "Bad-Key"))
         self.ok("delete", "Bad-Key")
+
+
+class Values(Base):
+    """Block scalars and the guard that stops a rewrite from changing a value."""
+
+    KEEP = "keepy:\n  alias: K\n  sequence: []\n  description: |+\n    hi\n\n\n"
+    AFTER = "after:\n  alias: A\n  sequence: []\n  description: |\n    tail\n"
+    WS = "w_one:\n  alias: W\n  sequence: []\n  description: |\n    first\n      \n    second\n"
+    NONL = "last:\n  alias: L\n  sequence: []\n  description: |\n    last"
+
+    def entries(self, rel):
+        return yaml.load(self.read(rel), Loader) or {}
+
+    def put_fake(self, rel, text):
+        self.put(rel, text)
+        self.fake.sync()
+
+    def test_a_keep_scalar_takes_its_trailing_blank_lines_along_on_a_move(self):
+        self.put_fake("scripts/k.yaml", self.KEEP)
+        self.ok("move", "keepy", "--to", "scripts/x.yaml")
+        self.assertEqual(
+            self.entries("scripts/x.yaml")["keepy"]["description"], "hi\n\n\n"
+        )
+        self.assertEqual(self.read("scripts/k.yaml"), "")
+
+    def test_a_keep_scalar_followed_by_an_entry_moves_whole(self):
+        self.put_fake("scripts/k.yaml", self.KEEP + self.AFTER)
+        self.ok("move", "keepy", "--to", "scripts/x.yaml")
+        self.assertEqual(
+            self.entries("scripts/x.yaml")["keepy"]["description"], "hi\n\n\n"
+        )
+        self.assertEqual(
+            self.entries("scripts/k.yaml")["after"]["description"], "tail\n"
+        )
+        self.ok("move", "after", "--to", "scripts/x.yaml")
+        found = self.entries("scripts/x.yaml")
+        self.assertEqual(found["keepy"]["description"], "hi\n\n\n")
+        self.assertEqual(found["after"]["description"], "tail\n")
+
+    def test_an_entry_appended_after_a_keep_scalar_leaves_it_alone(self):
+        self.put_fake("scripts/t.yaml", self.KEEP)
+        self.ok("move", "lab_third", "--to", "scripts/t.yaml")
+        found = self.entries("scripts/t.yaml")
+        self.assertEqual(found["keepy"]["description"], "hi\n\n\n")
+        self.assertIn("lab_third", found)
+
+    def test_create_keeps_the_trailing_blank_lines_of_a_keep_scalar(self):
+        self.ok(
+            "create", self.new_input(self.KEEP + self.AFTER), "--to", "scripts/x.yaml"
+        )
+        found = self.entries("scripts/x.yaml")
+        self.assertEqual(found["keepy"]["description"], "hi\n\n\n")
+        self.assertEqual(found["after"]["description"], "tail\n")
+
+    def test_delete_around_a_keep_scalar_leaves_its_value(self):
+        self.put_fake("scripts/k.yaml", self.KEEP + self.AFTER)
+        self.ok("delete", "after")
+        self.assertEqual(
+            self.entries("scripts/k.yaml")["keepy"]["description"], "hi\n\n\n"
+        )
+
+    def test_create_keeps_a_whitespace_only_line_inside_a_block_scalar(self):
+        self.put_fake("scripts/t.yaml", "  indented:\n    alias: I\n    sequence: []\n")
+        self.ok("create", self.new_input(self.WS), "--to", "scripts/t.yaml")
+        found = self.entries("scripts/t.yaml")
+        self.assertEqual(found["w_one"]["description"], "first\n  \nsecond\n")
+
+    def test_move_keeps_a_whitespace_only_line_inside_a_block_scalar(self):
+        self.put_fake("scripts/k.yaml", self.WS)
+        self.put_fake("scripts/t.yaml", "  indented:\n    alias: I\n    sequence: []\n")
+        self.ok("move", "w_one", "--to", "scripts/t.yaml")
+        found = self.entries("scripts/t.yaml")
+        self.assertEqual(found["w_one"]["description"], "first\n  \nsecond\n")
+
+    def test_a_file_without_a_final_newline_that_ends_in_a_block_scalar(self):
+        self.put_fake("scripts/n.yaml", self.NONL)
+        before = self.snapshot()
+        err = self.fails("create", self.new_input(), "--to", "scripts/n.yaml")
+        self.assertIn("final newline", err)
+        self.assertIn("last", err)
+        err = self.fails("move", "lab_third", "--to", "scripts/n.yaml")
+        self.assertIn("final newline", err)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.fake.reloads(), [])
+
+    def test_the_guard_stops_a_create_that_changes_an_untouched_entry(self):
+        real = self.tool.ents.append_text
+        self.tool.ents.append_text = lambda fi, lines, eol: real(
+            fi, lines, eol
+        ).replace("alias: Third", "alias: Changed")
+        before = self.snapshot()
+        err = self.fails("create", self.new_input(), "--to", "scripts_lab.yaml")
+        self.assertIn("lab_third would change", err)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.fake.reloads(), [])
+
+    def test_the_guard_stops_a_create_that_changes_a_new_entry(self):
+        real = self.tool.ents.append_text
+        self.tool.ents.append_text = lambda fi, lines, eol: real(
+            fi, lines, eol
+        ).replace("New one", "Another")
+        before = self.snapshot()
+        err = self.fails("create", self.new_input(), "--to", "scripts_lab.yaml")
+        self.assertIn("would not keep its value", err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_the_guard_stops_a_delete_that_changes_another_entry(self):
+        real = self.tool.ents.plan_cut
+        self.tool.ents.plan_cut = lambda e: self.changed_cut(real(e))
+        before = self.snapshot()
+        err = self.fails("delete", "lab_second")
+        self.assertIn("would change", err)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.fake.removals(), [])
+
+    def changed_cut(self, cut):
+        text, fi, known = cut
+        text = text.replace("alias: First", "alias: Changed")
+        return text, self.tool.ents.parse_whole(fi.path, text), known
+
+    def test_the_guard_stops_a_move_that_changes_the_source(self):
+        real = self.tool.ents.plan_cut
+        self.tool.ents.plan_cut = lambda e: self.changed_cut(real(e))
+        before = self.snapshot()
+        err = self.fails("move", "lab_third", "--to", "scripts/x.yaml")
+        self.assertIn("would change", err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_the_guard_stops_a_move_that_changes_the_target(self):
+        self.put_fake("scripts/t.yaml", self.AFTER)
+        real = self.tool.ents.append_text
+        self.tool.ents.append_text = lambda fi, lines, eol: real(
+            fi, lines, eol
+        ).replace("tail", "tale")
+        before = self.snapshot()
+        err = self.fails("move", "lab_third", "--to", "scripts/t.yaml")
+        self.assertIn("after would change", err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_the_guard_stops_a_move_that_changes_the_moved_entry(self):
+        real = self.tool.ents.append_text
+        self.tool.ents.append_text = lambda fi, lines, eol: real(
+            fi, lines, eol
+        ).replace("alias: Third", "alias: Changed")
+        before = self.snapshot()
+        err = self.fails("move", "lab_third", "--to", "scripts/x.yaml")
+        self.assertIn("would not keep its value", err)
+        self.assertEqual(self.snapshot(), before)
+
+
+class DocumentMarkers(Base):
+    """Files that hold a `---` line, comments, or a closing `...`."""
+
+    def entries(self, text):
+        return list((yaml.load(text, Loader) or {}).items())
+
+    ONE = "one_x:\n  alias: X\n  sequence: []\n"
+    TWO = "two_y:\n  alias: Y\n  sequence: []\n"
+
+    def test_a_file_of_only_a_document_start_is_an_empty_writable_file(self):
+        for text in (
+            "---\n",
+            "---\n# only a comment\n\n",
+            "--- # note\n",
+            "---\n...\n",
+        ):
+            self.put("scripts/m.yaml", text)
+            self.fake.sync()
+            files = self.ok("files")
+            self.assertEqual(files["warnings"], [], text)
+            self.assertTrue(all(s["writable"] for s in files["sources"]), text)
+            self.ok("create", self.new_input(self.ONE), "--to", "scripts/m.yaml")
+            new = self.read("scripts/m.yaml")
+            self.assertTrue(
+                new.startswith(text.split("...")[0].rstrip("\n") + "\n"), text
+            )
+            self.assertEqual(len(self.entries(new)), 1, text)
+            self.ok("delete", "one_x")
+
+    def test_the_last_entry_can_leave_and_the_file_stays_usable(self):
+        self.put("scripts/m.yaml", "---\n# kept\n\n" + self.ONE)
+        self.fake.sync()
+        self.ok("move", "one_x", "--to", "scripts/n.yaml")
+        self.assertEqual(self.read("scripts/m.yaml"), "---\n# kept\n\n")
+        self.ok("move", "one_x", "--to", "scripts/m.yaml")
+        self.assertTrue(self.read("scripts/m.yaml").startswith("---\n# kept\n\n"))
+        self.ok("delete", "one_x")
+        self.assertEqual(self.read("scripts/m.yaml"), "---\n# kept\n\n")
+        self.ok("create", self.new_input(self.TWO), "--to", "scripts/m.yaml")
+
+    def test_entries_after_a_document_start_stay_after_it(self):
+        for start in ("---\n", "--- # note\n"):
+            self.put("scripts/m.yaml", start + self.ONE)
+            self.fake.sync()
+            self.ok("create", self.new_input(self.TWO), "--to", "scripts/m.yaml")
+            new = self.read("scripts/m.yaml")
+            self.assertTrue(new.startswith(start + self.ONE + "\n"), new)
+            self.assertEqual(len(self.entries(new)), 2)
+            self.ok("delete", "two_y")
+            self.ok("delete", "one_x")
+
+    def test_entries_go_before_a_closing_document_end(self):
+        self.put("scripts/m.yaml", "---\n" + self.ONE + "# last words\n...\n# after\n")
+        self.fake.sync()
+        self.ok("create", self.new_input(self.TWO), "--to", "scripts/m.yaml")
+        new = self.read("scripts/m.yaml")
+        self.assertTrue(new.endswith("\n...\n# after\n"), new)
+        self.assertLess(new.index("two_y"), new.index("\n...\n"))
+        self.assertTrue(new.startswith("---\n" + self.ONE + "# last words\n\n"))
+        self.assertEqual(len(self.entries(new)), 2)
+        self.ok("move", "two_y", "--to", "scripts/other.yaml")
+        self.assertEqual(self.read("scripts/m.yaml").count("..."), 1)
+        self.assertEqual(len(self.entries(self.read("scripts/m.yaml"))), 1)
+
+    def test_a_document_end_without_a_final_newline(self):
+        self.put("scripts/m.yaml", self.ONE + "...")
+        self.fake.sync()
+        self.ok("create", self.new_input(self.TWO), "--to", "scripts/m.yaml")
+        new = self.read("scripts/m.yaml")
+        self.assertTrue(new.endswith("...")), new
+        self.assertEqual(len(self.entries(new)), 2)
+
+
+class HiddenKeys(Base):
+    """Names held by keys that are no script this tool reads."""
+
+    def hide(self, text="shadow: !include shadow.yaml\n"):
+        self.put("scripts.yaml", UI_FILE + text)
+        self.fake.sync()
+
+    def test_create_refuses_a_name_held_by_an_include_or_an_alias(self):
+        for text, name in (
+            ("shadow: !include shadow.yaml\n", "shadow"),
+            ("base: &b\n  sequence: []\ncopy: *b\n", "copy"),
+        ):
+            self.hide(text)
+            before = self.snapshot()
+            err = self.fails(
+                "create",
+                self.new_input(f"{name}:\n  sequence: []\n"),
+                "--to",
+                "scripts_lab.yaml",
+            )
+            self.assertIn(f"object_id {name} already exists", err)
+            self.assertIn("scripts.yaml:", err)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(self.fake.reloads(), [])
+
+    def test_one_name_among_several_stops_the_whole_create(self):
+        self.hide()
+        before = self.snapshot()
+        text = "fine_one:\n  sequence: []\nshadow:\n  sequence: []\n"
+        self.assertIn(
+            "shadow already exists",
+            self.fails("create", self.new_input(text), "--to", "scripts_lab.yaml"),
+        )
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_merge_key_holds_no_name(self):
+        self.put("scripts.yaml", "base: &b\n  sequence: []\n<<: *b\n")
+        self.fake.sync()
+        out = self.ok("files")
+        self.assertEqual(out["total_entries"], 1 + 3 + 1)
+        self.ok("create", self.new_input(), "--to", "scripts_lab.yaml")
+
+    def test_a_name_that_only_a_skipped_key_holds_cannot_be_addressed(self):
+        self.hide()
+        before = self.snapshot()
+        for argv in (
+            ("get", "shadow"),
+            ("update", "shadow"),
+            ("delete", "shadow"),
+            ("move", "shadow", "--to", "scripts/x.yaml"),
+        ):
+            err = self.fails(*argv)
+            self.assertIn("no script with object_id shadow", err, argv)
+            self.assertIn("scripts.yaml:", err, argv)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_a_real_entry_sharing_a_name_with_a_skipped_key_is_ambiguous(self):
+        self.hide()
+        self.put("scripts/x.yaml", "shadow:\n  alias: Real\n  sequence: []\n")
+        self.fake.sync()
+        before = self.snapshot()
+        for argv in (
+            ("get", "shadow"),
+            ("update", "shadow"),
+            ("delete", "shadow"),
+            ("move", "shadow", "--to", "scripts/y.yaml"),
+        ):
+            err = self.fails(*argv)
+            self.assertIn("ambiguous", err, argv)
+            self.assertIn("scripts.yaml:", err, argv)
+            self.assertIn("scripts/x.yaml:", err, argv)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.fake.removals(), [])
+
+    def test_a_skipped_key_in_the_target_file_does_not_stop_a_move_of_another_name(
+        self,
+    ):
+        self.hide()
+        self.ok("move", "lab_third", "--to", "scripts.yaml")
+        self.assertIn("shadow: !include shadow.yaml", self.read("scripts.yaml"))
 
 
 class Validation(Base):
@@ -1151,18 +1273,18 @@ class Move(Base):
 
     def test_a_failing_second_write_still_restores_the_first(self):
         before = self.snapshot()
-        real = self.tool.atomic_write
+        real = self.tool.ents.atomic_write
 
         def second_fails(path, raw):
             if path == self.path("scripts_lab.yaml"):
                 raise OSError("disk full")
             real(path, raw)
 
-        self.tool.atomic_write = second_fails
+        self.tool.ents.atomic_write = second_fails
         err = self.fails("move", "lab_third", "--to", "scripts/x.yaml")
         self.assertIn("disk full", err)
         self.assertIn("removed the new file", err)
-        self.tool.atomic_write = real
+        self.tool.ents.atomic_write = real
         self.assertEqual(self.snapshot(), before)
 
     def test_both_files_are_checked_before_either_is_written(self):
@@ -1183,8 +1305,8 @@ class Move(Base):
 
     def test_the_target_is_written_before_the_source(self):
         order = []
-        real = self.tool.atomic_write
-        self.tool.atomic_write = lambda path, raw: (
+        real = self.tool.ents.atomic_write
+        self.tool.ents.atomic_write = lambda path, raw: (
             order.append(path),
             real(path, raw),
         )[1]
@@ -1293,14 +1415,14 @@ class Update(Base):
     def test_the_orphan_check_is_skipped_with_packages_and_notes_lookup_failures(self):
         self.put("scripts.yaml", UI_FILE.replace("ui_slug:", "renamed:"))
         self.fake.sticky.add("ui_slug")
-        real = self.tool.state_of
+        real = self.tool.ents.state_of
 
         def flaky(entity_id):
             if entity_id == "script.ui_slug":
                 raise RuntimeError("boom")
             return real(entity_id)
 
-        self.tool.state_of = flaky
+        self.tool.ents.state_of = flaky
         self.assertIn("orphan check failed", self.ok("update", "renamed")["note"])
         self.put(
             "configuration.yaml",
@@ -1320,7 +1442,7 @@ class Update(Base):
             }
         ]
         self.fake.states.clear()
-        self.tool.reload_id = lambda ident: None
+        self.tool.ents.reload_id = lambda ident: None
         out = self.ok("update", "ui_slug")
         self.assertEqual(out["entity_id"], "script.off")
         self.assertIn("disabled", out["note"])
@@ -1507,7 +1629,7 @@ class Unreadable(Base):
         def dropped(*a, **k):
             raise ConnectionResetError("connection reset by peer")
 
-        self.tool.ha_http = dropped
+        self.tool.ents.ha_http = dropped
         err = self.fails("create", self.new_input(), "--to", "scripts_lab.yaml")
         self.assertIn("restored the original", err)
         self.assertIn("connection reset", err)

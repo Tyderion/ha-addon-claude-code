@@ -67,10 +67,10 @@ class AutomationKind(ents.ListKind):
     def resolve(self, ident):
         if not ident.startswith("automation."):
             return ident
-        for r in ents.registry():
-            if r.get("entity_id") == ident and r.get("platform") == "automation":
-                return str(r.get("unique_id"))
-        raise RuntimeError(f"no automation registered as {ident}")
+        found = ents.ident_of(ident)
+        if found is None:
+            raise RuntimeError(f"no automation registered as {ident}")
+        return found
 
     def check(self, entry, data):
         if entry.id is None or data.get("id") is None:

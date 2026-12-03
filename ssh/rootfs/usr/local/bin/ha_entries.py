@@ -13,6 +13,7 @@ import argparse
 import bisect
 import json
 import os
+import re
 import time
 
 import yaml
@@ -31,7 +32,6 @@ POLL_SECONDS = 15.0
 POLL_INTERVAL = 0.5
 MODES = ("single", "restart", "queued", "parallel")
 HINT = "run `ha core check` for a full-config check; this tool never runs it"
-WRITABLE = {"writable": True}
 STR_TAG = "tag:yaml.org,2002:str"
 
 # The Kind of the tool that is running; set by run()
@@ -51,14 +51,14 @@ class Scan(yaml.SafeLoader):
 
     def __init__(self, stream):
         super().__init__(stream)
-        self.defs = []  # (name, character index)
+        self.defs = []  # (name, mark), in document order
         self.uses = []
         self.missing = []  # aliases whose anchor is not defined (before them)
 
     def compose_node(self, parent, index):
         event = self.peek_event()
         if isinstance(event, yaml.AliasEvent):
-            self.uses.append((event.anchor, event.start_mark.index))
+            self.uses.append((event.anchor, event.start_mark))
             if event.anchor not in self.anchors:
                 self.get_event()
                 self.missing.append(event.anchor)
@@ -66,7 +66,7 @@ class Scan(yaml.SafeLoader):
                     "tag:yaml.org,2002:null", "", event.start_mark, event.end_mark
                 )
         elif event.anchor is not None:
-            self.defs.append((event.anchor, event.start_mark.index))
+            self.defs.append((event.anchor, event.start_mark))
         return super().compose_node(parent, index)
 
 
@@ -78,13 +78,13 @@ Scan.add_multi_constructor("!", _placeholder)
 
 
 def scan_text(text):
-    """Compose `text`: (root node or None, anchor defs, anchor uses, loader)."""
+    """Compose `text`: (root node or None, the loader with its anchor notes)."""
     loader = Scan(text)
     try:
         root = loader.get_single_node()
     finally:
         loader.dispose()
-    return root, loader.defs, loader.uses, loader
+    return root, loader
 
 
 class Lines(list):
@@ -188,6 +188,41 @@ def last_nonblank(lines, first, end):
     return j
 
 
+def block_end(lines, end, col):
+    """Last line of the block that goes on after line `end`: the following lines
+    that are blank or indented deeper than `col`."""
+    j = end + 1
+    while j < len(lines) and (is_blank(lines[j]) or indent_of(lines[j]) > col):
+        j += 1
+    return j - 1
+
+
+def scalars(node):
+    """Each scalar under `node` once, aliased parts included."""
+    stack, seen = [node], set()
+    while stack:
+        n = stack.pop()
+        if n is None or id(n) in seen:
+            continue
+        seen.add(id(n))
+        if isinstance(n, yaml.MappingNode):
+            for k, v in n.value:
+                stack += [k, v]
+        elif isinstance(n, yaml.SequenceNode):
+            stack += n.value
+        else:
+            yield n
+
+
+def value_of(mapping, name):
+    """The value node under `name` in a mapping node (the last, if repeated), or None."""
+    found = None
+    for k, v in mapping.value:
+        if isinstance(k, yaml.ScalarNode) and k.value == name:
+            found = v
+    return found
+
+
 def owned_start(lines, line, col, floor):
     """First line an entry owns: comment lines directly above its `-` or key."""
     i = line
@@ -221,12 +256,11 @@ def dash_of(lines, item):
 class Entry:
     """One entry: where its lines are and how it is included."""
 
-    def __init__(self, fi, node, index, source, ident=None):
+    def __init__(self, fi, node, index, ident):
         self.fi = fi
         self.node = node
         self.index = index  # position among the file's entries, None when read-only
-        self.source = source
-        self.id = ident if ident is not None else KIND.node_id(node)
+        self.id = ident
         self.first = self.last = self.end = 0
         self.line = 0  # line of the `-` or key that opens the entry
         self.col = 0  # its column
@@ -244,9 +278,9 @@ class Entry:
         return self.id or f"entry {self.index + 1 if self.index is not None else 1}"
 
 
-def whole_file_entry(fi, node, source, ident, first):
+def whole_file_entry(fi, node, ident, first):
     """The one entry a whole file (or an inline mapping) is."""
-    e = Entry(fi, node, None, source, ident)
+    e = Entry(fi, node, None, ident)
     e.line = e.first = first
     head = fi.lines.line_of(node.start_mark)
     e.end = e.last = e.content_end = content_end(node, head, fi.lines)
@@ -267,18 +301,27 @@ class FileInfo:
         self.lines = split_lines(self.text)
         self.error = None
         self.root = None
-        self.defs = self.uses = []
+        self.defs = self.uses = []  # (anchor name, line)
         self.loader = None
         self.skipped = []  # why some keys are no entry; refilled by entries()
+        self.hidden = []  # (name, line) of those keys that have a name
         try:
-            self.root, defs, uses, self.loader = scan_text(self.text)
+            self.root, self.loader = scan_text(self.text)
         except yaml.YAMLError as e:
             self.error = " ".join(str(e).split())
             return
-        self.defs = [(n, self.line_at(i)) for n, i in defs]
-        self.uses = [(n, self.line_at(i)) for n, i in uses]
+        root = self.root
+        if (
+            isinstance(root, yaml.ScalarNode)
+            and root.tag == "tag:yaml.org,2002:null"
+            and not root.value
+            and not self.loader.defs
+        ):
+            self.root = None  # a file of only `---` (and comments) is empty
+        self.defs = [(n, self.lines.line_of(m)) for n, m in self.loader.defs]
+        self.uses = [(n, self.lines.line_of(m)) for n, m in self.loader.uses]
         if self.loader.missing:
-            found = self.entries(WRITABLE)
+            found = self.entries()
             parts = []
             for name in dict.fromkeys(self.loader.missing):
                 users = [e.label() for e in found if any(n == name for n, _ in e.uses)]
@@ -289,19 +332,15 @@ class FileInfo:
             self.error = "; ".join(parts)
             self.root = None
 
-    def line_at(self, index):
-        """The \\n-based line a character index falls on."""
-        return bisect.bisect_right(self.lines.offsets, index) - 1
-
     @property
     def splicable(self):
         """Whether entries can be added to or removed from this file's text."""
         return KIND.splicable(self.root)
 
-    def entries(self, source, root=None, read_only=False):
+    def entries(self, root=None):
         """The file's entries; `root` is a node inside the file (an inline key's
-        value) and `read_only` keeps its entries from being spliced."""
-        return KIND.entries(self, source, root, read_only)
+        value), whose entries are never spliced."""
+        return KIND.entries(self, root)
 
     def annotate(self, entries):
         """Record each entry's uses of anchors, with the entry that defines each."""
@@ -317,7 +356,7 @@ class FileInfo:
             if not e:
                 continue
             origin = None
-            for dname, dline in sorted(self.defs, key=lambda d: d[1]):
+            for dname, dline in self.defs:
                 if dname == name and dline <= line:
                     origin = owner(dline)
             e.uses.append((name, origin))
@@ -343,9 +382,13 @@ class Kind:
     per_id_reload = True  # whether a reload covers one id (else the whole domain)
     root_node = None  # node class of a file's top level
     root_word = ""
+    id_key = None  # the key inside an entry that holds its id, if any
 
-    def node_id(self, node):
-        return None
+    def splicable(self, root):
+        """Whether entries can be added to or removed from a file with this top level."""
+        return root is None or (
+            isinstance(root, self.root_node) and not (root.flow_style and root.value)
+        )
 
     def check_ident(self, ident):
         """RuntimeError when `ident` cannot be used as this domain's id."""
@@ -360,19 +403,10 @@ class Kind:
         raise NotImplementedError
 
     def reload_command(self, ident):
-        return {
-            "type": "call_service",
-            "domain": self.domain,
-            "service": "reload",
-            "service_data": {"id": ident},
-        }
-
-    def new_ident(self, taken):
-        raise RuntimeError(f"every {self.noun} here needs a {self.id_word}")
-
-    def fix_ident(self, item, ident, body):
-        """The body as written to a file: with `ident` in its final form."""
-        return body
+        command = {"type": "call_service", "domain": self.domain, "service": "reload"}
+        if self.per_id_reload:
+            command["service_data"] = {"id": ident}
+        return command
 
     def input_error(self, root):
         """RuntimeError when the input's top level is a misunderstanding."""
@@ -383,27 +417,21 @@ class ListKind(Kind):
 
     root_node = yaml.SequenceNode
     root_word = "a list"
+    id_key = "id"
 
     def node_id(self, node):
-        ident = None
-        for k, v in node.value:
-            if isinstance(k, yaml.ScalarNode) and k.value == "id":
-                if isinstance(v, yaml.ScalarNode) and v.tag.startswith("tag:yaml"):
-                    ident = v.value.strip() or None
-        return ident
-
-    def splicable(self, root):
-        return root is None or (
-            isinstance(root, yaml.SequenceNode) and not (root.flow_style and root.value)
-        )
+        v = value_of(node, "id")
+        if isinstance(v, yaml.ScalarNode) and v.tag.startswith("tag:yaml"):
+            return v.value.strip() or None
+        return None
 
     def file_problem(self, fi):
         return None
 
-    def single_entries(self, fi, source, path):
-        return self.entries(fi, source)
+    def single_entries(self, fi, path):
+        return self.entries(fi)
 
-    def entries(self, fi, source, root=None, read_only=False):
+    def entries(self, fi, root=None):
         fi.skipped = []
         passed = root is not None
         root = root or fi.root
@@ -411,17 +439,19 @@ class ListKind(Kind):
             return []
         if isinstance(root, yaml.MappingNode):
             head = fi.lines.line_of(root.start_mark)
-            return [whole_file_entry(fi, root, source, None, head if passed else 0)]
+            return [
+                whole_file_entry(fi, root, self.node_id(root), head if passed else 0)
+            ]
         if not isinstance(root, yaml.SequenceNode):
             return []
         lines = fi.lines
         mappings = [
             (i, n) for i, n in enumerate(root.value) if isinstance(n, yaml.MappingNode)
         ]
-        if read_only or root.flow_style:
+        if passed or root.flow_style:
             found = []
             for _i, n in mappings:
-                e = Entry(fi, n, None, source)
+                e = Entry(fi, n, None, self.node_id(n))
                 head = lines.line_of(n.start_mark)
                 e.first = head if root.flow_style else dash_of(lines, n)[0]
                 e.last = last_nonblank(lines, e.first, content_end(n, head, lines))
@@ -432,19 +462,14 @@ class ListKind(Kind):
         found = []
         floor = 0
         for index, item in mappings:
-            e = Entry(fi, item, index, source)
+            e = Entry(fi, item, index, self.node_id(item))
             e.line, e.col = dash_of(lines, item)
             e.content_end = content_end(item, e.line, lines)
             e.first = owned_start(lines, e.line, e.col, floor)
             floor = e.content_end + 1
             found.append(e)
         for i, e in enumerate(found):
-            j = e.content_end + 1
-            while j < len(lines) and (
-                is_blank(lines[j]) or indent_of(lines[j]) > e.col
-            ):
-                j += 1
-            e.end = j - 1
+            e.end = block_end(lines, e.content_end, e.col)
             if i + 1 < len(found):
                 e.end = min(e.end, found[i + 1].first - 1)
             e.last = last_nonblank(lines, e.first, e.end)
@@ -453,7 +478,7 @@ class ListKind(Kind):
 
     def style(self, fi):
         """(dash column, content offset) of a file's first entry; (0, 2) when empty."""
-        for e in fi.entries(WRITABLE):
+        for e in fi.entries():
             start = e.node.start_mark
             same_line = fi.lines.line_of(start) == e.line
             return e.col, max(fi.lines.col_of(start) - e.col, 2) if same_line else 2
@@ -477,8 +502,8 @@ class ListKind(Kind):
                 raise RuntimeError(
                     f"write the {self.noun} as a block mapping, not in {{...}} form"
                 )
-            k, v = id_pair(n)
-            cand = None
+            v = value_of(n, "id")
+            ident = None
             if v is not None:
                 if not isinstance(v, yaml.ScalarNode) or not v.tag.startswith(
                     "tag:yaml"
@@ -486,7 +511,7 @@ class ListKind(Kind):
                     raise RuntimeError(
                         "the input's id must be a plain value, not a tag or alias"
                     )
-                cand = v.value.strip() or None
+                ident = v.value.strip() or None
             lead = dash_of(lines, n)[1] if root is not n else -1
             items.append(
                 Item(
@@ -495,7 +520,7 @@ class ListKind(Kind):
                     lines.line_of(n.start_mark),
                     lines.col_of(n.start_mark),
                     lead,
-                    cand,
+                    ident,
                 )
             )
         return items
@@ -506,7 +531,7 @@ class ListKind(Kind):
         for i, line in enumerate(body):
             if i == 0:
                 out.append(pad + "-" + " " * (offset - 1) + line + eol)
-            elif is_blank(line):
+            elif line == "":
                 out.append(eol)
             else:
                 out.append(pad + " " * offset + line + eol)
@@ -518,8 +543,8 @@ class ListKind(Kind):
             n += 1
         return str(n)
 
-    def fix_ident(self, item, ident, body):
-        return with_id(body, ident)
+    def fix_ident(self, item):
+        return with_id(item.body, item.ident)
 
 
 class MapKind(Kind):
@@ -528,21 +553,16 @@ class MapKind(Kind):
     root_node = yaml.MappingNode
     root_word = "a mapping"
 
-    def splicable(self, root):
-        return root is None or (
-            isinstance(root, yaml.MappingNode) and not (root.flow_style and root.value)
-        )
-
     def file_problem(self, fi):
         if fi.root is None or isinstance(fi.root, yaml.MappingNode):
             return None
         return f"top level is not a mapping of {self.plural}"
 
-    def single_entries(self, fi, source, path):
+    def single_entries(self, fi, path):
         """The whole file is one entry, named after the file."""
         fi.skipped = []
         stem = os.path.splitext(os.path.basename(path))[0]
-        return [whole_file_entry(fi, fi.root, source, stem, 0)]
+        return [whole_file_entry(fi, fi.root, stem, 0)]
 
     def non_entry(self, k, v):
         """Why this key/value pair is not an entry this tool can address, or None."""
@@ -558,8 +578,8 @@ class MapKind(Kind):
             return "not a mapping"
         return None
 
-    def entries(self, fi, source, root=None, read_only=False):
-        fi.skipped = []
+    def entries(self, fi, root=None):
+        fi.skipped, fi.hidden = [], []
         root = root or fi.root
         if not isinstance(root, yaml.MappingNode):
             return []
@@ -581,13 +601,12 @@ class MapKind(Kind):
                     f"{fi.path}:{line + 1}: `{name}` is {why}: this tool does not "
                     f"read or edit it as a {self.noun}"
                 )
+                if isinstance(k, yaml.ScalarNode) and why != "a merge key":
+                    fi.hidden.append((name, line))
                 continue
-            e = Entry(fi, v, len(found), source, k.value)
+            e = Entry(fi, v, len(found), k.value)
             e.line, e.col, e.first, e.content_end = line, col, first, end
-            j = end + 1
-            while j < len(lines) and (is_blank(lines[j]) or indent_of(lines[j]) > col):
-                j += 1
-            e.end = j - 1
+            e.end = block_end(lines, end, col)
             if i + 1 < len(slots):
                 e.end = min(e.end, slots[i + 1][4] - 1)
             e.last = last_nonblank(lines, e.first, e.end)
@@ -597,7 +616,7 @@ class MapKind(Kind):
 
     def style(self, fi):
         """(key column, 0) of a file's first entry; (0, 0) when empty."""
-        for e in fi.entries(WRITABLE):
+        for e in fi.entries():
             return e.col, 0
         return 0, 0
 
@@ -627,13 +646,14 @@ class MapKind(Kind):
 
     def render_entry(self, body, style, eol):
         pad = " " * style[0]
-        return [eol if is_blank(line) else pad + line + eol for line in body]
+        return [eol if line == "" else pad + line + eol for line in body]
 
-    def fix_ident(self, item, ident, body):
+    def fix_ident(self, item):
         """A key that would not load as a string is written quoted."""
+        body = item.body
         if item.key.tag != STR_TAG:
             length = item.key.end_mark.index - item.key.start_mark.index
-            body = [json.dumps(ident) + body[0][length:]] + body[1:]
+            body = [json.dumps(item.ident) + body[0][length:]] + body[1:]
         return body
 
 
@@ -647,6 +667,7 @@ class Discovery:
         self.entries = []
         self.warnings = []
         self.packages = False
+        self.hidden = {}  # name -> where, of keys that are no entry but hold a name
         self.files = {}
         # every file seen: None when a create or delete may write it, else why not
         self.targets = {}
@@ -728,7 +749,7 @@ class Discovery:
         src = self.new_source(key, None, cfg.path, "inline", False)
         self.targets[cfg.path] = self.read_only(cfg.path, src)
         if isinstance(node, (yaml.SequenceNode, yaml.MappingNode)):
-            self.add(src, cfg, cfg.entries(src, node, read_only=True))
+            self.add(src, cfg, cfg.entries(node))
         else:
             self.warn(f"`{key}` has a value this tool does not read")
 
@@ -736,6 +757,9 @@ class Discovery:
         for w in fi.skipped:
             self.warn(w)
         fi.skipped = []
+        for name, line in fi.hidden:
+            self.hidden.setdefault(name, []).append(f"{fi.path}:{line + 1}")
+        fi.hidden = []
         for e in entries:
             src["entries"] += 1
             self.entries.append(e)
@@ -747,34 +771,33 @@ class Discovery:
 
     def include_file(self, key, tag, path):
         src = self.new_source(key, tag, path, "file", True)
+
+        def unusable(error, warning):
+            src["error"] = error
+            src["writable"] = False
+            self.targets[path] = f"{path} is a read-only source; {error}"
+            self.warn(warning)
+
         try:
             fi = self.load(path)
         except FileNotFoundError:
-            src["error"] = "missing"
-            src["writable"] = False
-            self.targets[path] = f"{path} is a read-only source; missing"
-            self.warn(f"`{key}: {tag}` points at {path}, which does not exist")
+            unusable(
+                "missing", f"`{key}: {tag}` points at {path}, which does not exist"
+            )
             return
         except (OSError, RuntimeError) as e:
-            src["error"] = f"cannot be read: {e}"
-            src["writable"] = False
-            self.targets[path] = f"{path} is a read-only source; it cannot be read: {e}"
-            self.warn(f"{path} cannot be read: {e}")
+            unusable(f"cannot be read: {e}", f"{path} cannot be read: {e}")
             return
-        problem = fi.error or KIND.file_problem(fi)
+        if fi.error:
+            unusable(fi.error, f"{path} does not parse: {fi.error}")
+            return
+        problem = KIND.file_problem(fi)
         if problem:
-            src["error"] = problem
-            src["writable"] = False
-            self.targets[path] = f"{path} is a read-only source; {problem}"
-            self.warn(
-                f"{path} does not parse: {problem}"
-                if fi.error
-                else f"{path}: {problem}"
-            )
+            unusable(problem, f"{path}: {problem}")
             return
         src["writable"] = fi.splicable
         self.targets[path] = None if fi.splicable else self.read_only(path, src)
-        self.add(src, fi, fi.entries(src))
+        self.add(src, fi, fi.entries())
 
     def include_dir(self, key, tag, path):
         writable = tag == KIND.merge_tag
@@ -821,7 +844,7 @@ class Discovery:
                         "without an error"
                     )
                     continue
-                entries = fi.entries(src)
+                entries = fi.entries()
                 self.targets[p] = None if fi.splicable else self.read_only(p, src)
             else:
                 if fi.root is None:
@@ -832,7 +855,7 @@ class Discovery:
                         f"{p}: under {tag} each file must be one {KIND.noun} mapping"
                     )
                     continue
-                entries = KIND.single_entries(fi, src, p)
+                entries = KIND.single_entries(fi, p)
             row["entries"] = len(entries)
             self.add(src, fi, entries)
 
@@ -885,14 +908,24 @@ def dir_files(directory):
 
 
 def registry():
-    return ha_result({"type": "config/entity_registry/list"}) or []
+    """This domain's rows of the entity registry."""
+    rows = ha_result({"type": "config/entity_registry/list"}) or []
+    return [r for r in rows if r.get("platform") == KIND.domain]
 
 
 def row_for(ident):
     """The entity registry row of the entry with this id, or None."""
     for r in registry():
-        if r.get("platform") == KIND.domain and str(r.get("unique_id")) == ident:
+        if str(r.get("unique_id")) == ident:
             return r
+    return None
+
+
+def ident_of(entity_id):
+    """The id of the entry behind this entity_id in the registry, or None."""
+    for r in registry():
+        if r.get("entity_id") == entity_id:
+            return str(r.get("unique_id"))
     return None
 
 
@@ -989,33 +1022,7 @@ def secret_names(path, cfg):
 
 def secrets_in(node):
     """Names given to `!secret` anywhere in the node, aliased parts included."""
-    found, stack, seen = set(), [node], set()
-    while stack:
-        n = stack.pop()
-        if id(n) in seen:
-            continue
-        seen.add(id(n))
-        if isinstance(n, yaml.MappingNode):
-            for k, v in n.value:
-                stack += [k, v]
-        elif isinstance(n, yaml.SequenceNode):
-            stack += n.value
-        elif n.tag == "!secret":
-            found.add(n.value)
-    return found
-
-
-def jsonable(value):
-    if isinstance(value, dict):
-        return {
-            (k if isinstance(k, str) else json.dumps(k)): jsonable(v)
-            for k, v in value.items()
-        }
-    if isinstance(value, (list, tuple, set)):
-        return [jsonable(v) for v in value]
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    return str(value)
+    return {n.value for n in scalars(node) if n.tag == "!secret"}
 
 
 def check_mode(data):
@@ -1027,7 +1034,10 @@ def check_mode(data):
 
 def validate_entry(entry, cfg):
     """Check one entry locally and with Home Assistant; raise RuntimeError."""
-    data = jsonable(entry.fi.loader.construct_object(entry.node, deep=True))
+    value = entry.fi.loader.construct_object(entry.node, deep=True)
+    data = json.loads(
+        json.dumps(value, default=lambda v: list(v) if isinstance(v, set) else str(v))
+    )
     missing = sorted(secrets_in(entry.node) - secret_names(entry.fi.path, cfg))
     if missing:
         raise RuntimeError(
@@ -1080,7 +1090,7 @@ def whole_checks(disc, entry_path, new_fi, expect_ids, ignore=()):
     """Cross-source id check on the file as it would be; ids must match `expect_ids`.
 
     `ignore` names ids that are about to leave another file (a move)."""
-    new_entries = new_fi.entries(WRITABLE)
+    new_entries = new_fi.entries()
     got = [e.id for e in new_entries]
     if got != expect_ids:
         raise RuntimeError(
@@ -1104,13 +1114,13 @@ def whole_checks(disc, entry_path, new_fi, expect_ids, ignore=()):
     return new_entries
 
 
-def commit(changes, idents, want_present, new_ids=(), had_rows=None):
+def commit(changes, idents, want_present, fresh=()):
     """Write each (path, old_raw, new_text) in order, reload `idents`, confirm
     each entity; put every file back from memory on failure.
 
-    `old_raw` None means the file is new. `new_ids` are ids this write makes;
-    when one fails, the registry row Home Assistant made for it is dropped
-    again unless `had_rows` says it had one before. Returns {id: (entity_id, note)}."""
+    `old_raw` None means the file is new. `fresh` are ids that had no registry
+    row before this write: on failure the row Home Assistant made for each is
+    dropped again. Returns {id: (entity_id, note)}."""
     done = []
     try:
         for path, old_raw, text in changes:
@@ -1123,9 +1133,8 @@ def commit(changes, idents, want_present, new_ids=(), had_rows=None):
             raise
         why = str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}"
         message = restore(done, idents, why)
-        for ident in new_ids:
-            if not (had_rows or {}).get(ident, True):
-                message += drop_new_row(ident)
+        for ident in fresh:
+            message += drop_new_row(ident)
         if isinstance(e, (KeyboardInterrupt, SystemExit)):
             raise
         raise RuntimeError(message) from None
@@ -1182,45 +1191,28 @@ def restore(done, idents, error):
 class Item:
     """One entry of an input text: where it sits and what it will be called."""
 
-    def __init__(self, node, key, first, col, lead, cand):
+    def __init__(self, node, key, first, col, lead, ident):
         self.node = node
         self.key = key  # the key node of a mapping entry
         self.first = first  # line of its first character
         self.col = col  # column of that character
         self.lead = lead  # its lines are the ones indented deeper than this
-        self.cand = cand  # the id the input gives it, or None
-        self.ident = None
+        self.ident = ident  # the id the input gives it, or None
         self.end = 0
         self.body = []
-
-
-def id_pair(mapping):
-    for k, v in mapping.value:
-        if isinstance(k, yaml.ScalarNode) and k.value == "id":
-            return k, v
-    return None, None
+        self.value = None  # its value in the input (for a create)
 
 
 def with_id(body, ident):
     """The body with its id written quoted (added as the first key when missing)."""
     text = "\n".join(body) + "\n"
-    root, _, _, _ = scan_text(text)
-    k, v = id_pair(root)
+    root, _ = scan_text(text)
+    v = value_of(root, "id")
     quoted = json.dumps(ident, ensure_ascii=False)
     if v is None:
         return [f"id: {quoted}"] + body
-    lines = text.split("\n")
-    where = split_lines(text)
-    s, e = v.start_mark, v.end_mark
-    n = where.line_of(s)
-    line = lines[n]
-    if s.index == e.index:  # `id:` with no value: the id goes after the colon
-        lines[n] = (
-            line[: where.col_of(s)].rstrip() + " " + quoted + line[where.col_of(e) :]
-        )
-        return lines[:-1]
-    lines[n] = line[: where.col_of(s)] + quoted + line[where.col_of(e) :]
-    return lines[:-1]
+    s, e = v.start_mark.index, v.end_mark.index  # s == e for an empty `id:`
+    return (text[:s].rstrip(" ") + " " + quoted + text[e:]).split("\n")[:-1]
 
 
 def structural(line):
@@ -1237,17 +1229,18 @@ def structural(line):
     raise RuntimeError(f"the input has a line outside every {KIND.noun}: {s!r}")
 
 
-def build_pieces(text, taken, fix_ids):
+def build_pieces(text, taken):
     """Cut an input text into pieces: ("line", text) for each comment or blank
     line outside an entry, ("entry", Item) for each entry. Blank lines and
     comments keep their order; leading and trailing blank lines are dropped.
 
-    `taken` is the set of ids in use (None skips the uniqueness checks); with
-    `fix_ids` each entry gets its final id, generated when the input has none."""
+    With `taken`, the set of ids in use (for a create), each entry gets its final
+    id, generated when the input has none, and ids must be unique; with None
+    (a move) entries are kept as they are."""
     if text.startswith("﻿"):
         text = text[1:]
     try:
-        root, _, _, loader = scan_text(text)
+        root, loader = scan_text(text)
     except yaml.YAMLError as e:
         raise RuntimeError(
             f"the input does not parse: {' '.join(str(e).split())}"
@@ -1259,12 +1252,10 @@ def build_pieces(text, taken, fix_ids):
     items = KIND.input_items(root, lines)
     seen = set()
     for it in items:
-        it.ident = it.cand
-        if fix_ids:
-            if it.ident is None:
-                it.ident = KIND.new_ident((taken or set()) | seen)
-            KIND.check_ident(it.ident)
         if taken is not None:
+            if it.ident is None:
+                it.ident = KIND.new_ident(taken | seen)
+            KIND.check_ident(it.ident)
             word = KIND.id_word
             if it.ident in taken:
                 raise RuntimeError(
@@ -1274,21 +1265,15 @@ def build_pieces(text, taken, fix_ids):
             if it.ident in seen:
                 raise RuntimeError(f"{word} {it.ident} occurs twice in the input")
         seen.add(it.ident)
-        j = content_end(it.node, it.first, lines) + 1
-        while j < len(lines) and (is_blank(lines[j]) or indent_of(lines[j]) > it.lead):
-            j += 1
-        it.end = j - 1
-        while it.end > it.first and is_blank(lines[it.end]):
-            it.end -= 1
+        end = block_end(lines, content_end(it.node, it.first, lines), it.lead)
+        it.end = trim_end(lines, it.first, end, it.node, text)
         for n in range(it.first, it.end + 1):
             raw = lines[n].rstrip("\r\n")
-            if is_blank(raw):
-                it.body.append("")
-            else:
-                cut = it.col if n == it.first else min(it.col, indent_of(raw))
-                it.body.append(raw[cut:])
-        if fix_ids:
-            it.body = KIND.fix_ident(it, it.ident, it.body)
+            cut = it.col if n == it.first else min(it.col, indent_of(raw))
+            it.body.append(raw[cut:])
+        if taken is not None:
+            it.value = entry_value(it.node, loader)
+            it.body = KIND.fix_ident(it)
     pieces, n, k = [], 0, 0
     while n < len(lines):
         if k < len(items) and n == items[k].first:
@@ -1315,31 +1300,44 @@ def render(pieces, style, eol):
     return out
 
 
-def ends_in_keep_scalar(fi):
-    """Whether the file's last scalar is a block scalar with a `+` (keep) indicator.
-
-    Its trailing blank lines are content, so a separating blank line would
-    change the value.
-    """
-    last, stack, seen = None, [fi.root], set()
-    while stack:
-        n = stack.pop()
-        if n is None or id(n) in seen:
-            continue
-        seen.add(id(n))
-        if isinstance(n, yaml.MappingNode):
-            for k, v in n.value:
-                stack += [k, v]
-        elif isinstance(n, yaml.SequenceNode):
-            stack += n.value
-        elif last is None or n.end_mark.index > last.end_mark.index:
+def last_scalar(node):
+    """The scalar under `node` that ends last."""
+    last = None
+    for n in scalars(node):
+        if last is None or n.end_mark.index > last.end_mark.index:
             last = n
+    return last
+
+
+def ends_in_keep(node, text):
+    """Whether the last scalar under `node` is a block scalar with a `+` (keep)
+    indicator. Its trailing blank lines are content, so a separating blank line
+    would change the value, and cutting them off would too.
+    """
+    last = last_scalar(node)
     if last is None or last.style not in ("|", ">"):
         return False
     start = last.start_mark.index
-    stop = fi.text.find("\n", start)
-    header = fi.text[start : stop if stop >= 0 else len(fi.text)].split("#")[0]
+    stop = text.find("\n", start)
+    header = text[start : stop if stop >= 0 else len(text)].split("#")[0]
     return "+" in header
+
+
+def trim_end(lines, first, end, node, text):
+    """The last line to take along for an entry that runs to line `end`.
+
+    Trailing blank lines are not the entry's, but they are when the entry ends
+    in a block scalar: all of them after a `|+`, and any line of spaces after
+    another, since a line with more spaces than the indentation is content."""
+    if ends_in_keep(node, text):
+        return end
+    last = last_scalar(node)
+    if last is not None and last.style in ("|", ">"):
+        j = min(end, len(lines) - 1)
+        while j > first and not lines[j].rstrip("\r\n"):
+            j -= 1
+        return j
+    return last_nonblank(lines, first, end)
 
 
 def append_text(fi, new_lines, eol):
@@ -1357,11 +1355,18 @@ def append_text(fi, new_lines, eol):
             + ("" if not after.strip() else after)
         )
     lines = list(fi.lines)
+    # a closing `...` ends the document, so entries go before it
+    j = len(lines) - 1
+    while j >= 0 and (is_blank(lines[j]) or lines[j].lstrip().startswith("#")):
+        j -= 1
+    tail = []
+    if j >= 0 and re.match(r"\.\.\.(\s|$)", lines[j]):
+        lines, tail = lines[:j], lines[j:]
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += eol
-    if lines and not is_blank(lines[-1]) and not ends_in_keep_scalar(fi):
+    if lines and not is_blank(lines[-1]) and not ends_in_keep(fi.root, fi.text):
         lines.append(eol)
-    return fi.bom + "".join(lines + new_lines)
+    return fi.bom + "".join(lines + new_lines + tail)
 
 
 # --- Locating things ---
@@ -1369,15 +1374,21 @@ def append_text(fi, new_lines, eol):
 
 def find_entry(disc, ident):
     found = disc.by_id(ident)
+    hidden = disc.hidden.get(ident, [])
     if not found:
         broken = [w for w in disc.warnings if "does not parse" in w]
+        if hidden:
+            broken.append(
+                f"a key {ident} at {', '.join(hidden)} is not a {KIND.noun} "
+                "mapping this tool reads"
+            )
         extra = ("; " + "; ".join(broken)) if broken else ""
         raise RuntimeError(
             f"no {KIND.noun} with {KIND.id_word} {ident} in any source "
             f"(see `{KIND.tool} files`){extra}"
         )
-    if len(found) > 1:
-        where = ", ".join(f"{e.path}:{e.first + 1}" for e in found)
+    if len(found) > 1 or hidden:
+        where = ", ".join([f"{e.path}:{e.first + 1}" for e in found] + hidden)
         raise RuntimeError(
             f"{KIND.id_word} {ident} is ambiguous ({where}); make the ids unique first"
         )
@@ -1493,7 +1504,7 @@ def orphans(disc):
     try:
         found = []
         for r in registry():
-            if r.get("platform") != KIND.domain or str(r.get("unique_id")) in known:
+            if str(r.get("unique_id")) in known:
                 continue
             if state_of(r["entity_id"]) is not None:
                 found.append(
@@ -1545,26 +1556,114 @@ def read_text(path):
         return f.read()
 
 
-def target_file(disc, path):
-    """(FileInfo, its raw bytes or None when the file is new)."""
+def canon(v, path=()):
+    """A comparable form of a constructed value (`nan` equals itself here)."""
+    if isinstance(v, (dict, list, tuple, set)):
+        if id(v) in path:
+            return ("cycle",)
+        path += (id(v),)
+        if isinstance(v, dict):
+            return ("dict", [(canon(k, path), canon(x, path)) for k, x in v.items()])
+        if isinstance(v, set):
+            return ("set", sorted(repr(canon(x, path)) for x in v))
+        return ("list", [canon(x, path) for x in v])
+    return (type(v).__name__, repr(v))
+
+
+def entry_value(node, loader):
+    """The entry's value, tags as placeholders and the id key left out."""
+    try:
+        value = loader.construct_object(node, deep=True)
+    except (yaml.YAMLError, TypeError, ValueError) as err:
+        return ("unreadable", str(err))
+    if KIND.id_key and isinstance(value, dict):
+        value = {k: x for k, x in value.items() if k != KIND.id_key}
+    return canon(value)
+
+
+def values_of(fi):
+    """{(id, n): value} of a file's entries: n-th entry of that id, and the
+    entries without an id counted by position."""
+    out, seen = {}, {}
+    for e in fi.entries():
+        n = seen[e.id] = seen.get(e.id, -1) + 1
+        out[(e.id, n)] = entry_value(e.node, fi.loader)
+    return out
+
+
+def newline_hint(text, what="file"):
+    """What to say when a text without a final newline may be why a value changes."""
+    if text and not text.endswith("\n"):
+        return f"; the {what} needs a final newline first (add one with the Edit tool)"
+    return ""
+
+
+def check_values(before, after, skip=()):
+    """RuntimeError when an entry of `before` (but those in `skip`) has another
+    value in `after`: a rewrite that changes a value must not be written."""
+    new = values_of(after)
+    for key, old in values_of(before).items():
+        if key[0] not in skip and new.get(key) != old:
+            who = (
+                f"{KIND.noun} {key[0]}"
+                if key[0] is not None
+                else f"{KIND.noun} number {key[1] + 1} of those without an id"
+            )
+            hint = newline_hint(before.text)
+            raise RuntimeError(
+                f"{before.path}: the value of {who} would change, so nothing "
+                f"was written{hint}"
+            )
+
+
+def plan_add(disc, path, pieces):
+    """What adding `pieces` to the file at `path` makes: (its raw bytes now, or
+    None when it is new; the new text; the new text parsed; the file as it is)."""
     fi = disc.files.get(path)
-    if fi:
-        return fi, fi.raw
-    return FileInfo(path, b""), None
+    old_raw = fi.raw if fi else None
+    if fi is None:
+        fi = FileInfo(path, b"")
+    eol = eol_of(fi.text)
+    new_text = append_text(fi, render(pieces, KIND.style(fi), eol), eol)
+    return old_raw, new_text, parse_whole(path, new_text), fi
+
+
+def plan_cut(e):
+    """What cutting entry `e` out of its file makes: (the new text, the new text
+    parsed, the ids that remain)."""
+    lines = e.fi.lines
+    new_text = e.fi.bom + "".join(lines[: e.first] + lines[e.end + 1 :])
+    remaining = [x.id for x in e.fi.entries() if x.first != e.first]
+    return new_text, parse_whole(e.path, new_text), remaining
 
 
 def cmd_create(args):
     disc = discover()
     path = resolve_target(disc, args.to)
     taken = {e.id for e in disc.entries if e.id}
-    pieces = build_pieces(read_text(args.file), taken, True)
+    text = read_text(args.file)
+    pieces = build_pieces(text, taken)
     idents = [value.ident for kind, value in pieces if kind == "entry"]
-    fi, old_raw = target_file(disc, path)
-    known = [e.id for e in fi.entries(WRITABLE)]
-    eol = eol_of(fi.text)
-    new_text = append_text(fi, render(pieces, KIND.style(fi), eol), eol)
-    new_fi = parse_whole(path, new_text)
-    new_entries = whole_checks(disc, path, new_fi, known + idents)
+    for ident in idents:
+        if ident in disc.hidden:
+            word = KIND.id_word
+            raise RuntimeError(
+                f"{word} {ident} already exists as a key this tool does not read "
+                f"({', '.join(disc.hidden[ident])}); {word}s must be unique across "
+                "all files"
+            )
+    old_raw, new_text, new_fi, fi = plan_add(disc, path, pieces)
+    new_entries = whole_checks(
+        disc, path, new_fi, [e.id for e in fi.entries()] + idents
+    )
+    check_values(fi, new_fi)
+    values = values_of(new_fi)
+    for kind, it in pieces:
+        if kind == "entry" and values[(it.ident, 0)] != it.value:
+            raise RuntimeError(
+                f"the new {KIND.noun} {it.ident} would not keep its value as "
+                f"written, so nothing was written{newline_hint(text, 'input')}"
+            )
     mine = [e for e in new_entries if e.id in idents]
     for e in mine:
         try:
@@ -1573,13 +1672,12 @@ def cmd_create(args):
             raise RuntimeError(
                 f"{e.id}: {err}" if len(mine) > 1 else str(err)
             ) from None
-    had_rows = {}
-    for ident in idents:
-        try:
-            had_rows[ident] = row_for(ident) is not None
-        except (RuntimeError, OSError, SystemExit):
-            pass  # unknown counts as "had one", so a rollback never removes it
-    results = commit([(path, old_raw, new_text)], idents, True, idents, had_rows)
+    try:
+        rows = {str(r.get("unique_id")) for r in registry()}
+        fresh = [i for i in idents if i not in rows]
+    except (RuntimeError, OSError, SystemExit):
+        fresh = []  # unknown counts as "had one", so a rollback never removes it
+    results = commit([(path, old_raw, new_text)], idents, True, fresh)
     created = []
     for e in mine:
         entity_id, note = results[e.id]
@@ -1594,18 +1692,8 @@ def cmd_create(args):
         )
     if len(created) == 1:
         one = created[0]
-        print_output(
-            {
-                "id": one["id"],
-                "entity_id": one["entity_id"],
-                "file": path,
-                "first_line": one["first_line"],
-                "last_line": one["last_line"],
-                **({"note": one["note"]} if "note" in one else {}),
-                "hint": HINT,
-            },
-            args.format,
-        )
+        out = {"id": one.pop("id"), "entity_id": one.pop("entity_id"), "file": path}
+        print_output({**out, **one, "hint": HINT}, args.format)
     else:
         print_output({"file": path, "created": created, "hint": HINT}, args.format)
 
@@ -1672,12 +1760,6 @@ def cmd_update(args):
     )
 
 
-def without_entry(e):
-    """The entry's file with the entry's lines (and its trailing blanks) cut out."""
-    lines = e.fi.lines
-    return e.fi.bom + "".join(lines[: e.first] + lines[e.end + 1 :])
-
-
 def cmd_delete(args):
     disc = discover()
     ident = KIND.resolve(args.ident)
@@ -1685,9 +1767,9 @@ def cmd_delete(args):
     if disc.targets[e.path]:
         raise RuntimeError(disc.targets[e.path])
     entity_id = entity_for(ident)
-    new_text = without_entry(e)
-    known = [x.id for x in e.fi.entries(WRITABLE) if x.first != e.first]
-    whole_checks(disc, e.path, parse_whole(e.path, new_text), known)
+    new_text, new_fi, known = plan_cut(e)
+    whole_checks(disc, e.path, new_fi, known)
+    check_values(e.fi, new_fi, skip=(ident,))
     commit([(e.path, e.fi.raw, new_text)], [ident], False)
     removed = False
     if entity_id:
@@ -1733,21 +1815,25 @@ def cmd_move(args):
             f"{', '.join(users)} use anchors defined in {ident}; moving it would "
             "break them, so nothing was moved"
         )
-    pieces = build_pieces("".join(e.fi.lines[e.first : e.last + 1]), None, False)
-    fi, old_raw = target_file(disc, path)
-    known = [x.id for x in fi.entries(WRITABLE)]
-    eol = eol_of(fi.text)
-    new_target = append_text(fi, render(pieces, KIND.style(fi), eol), eol)
-    new_source = without_entry(e)
-    source_known = [x.id for x in e.fi.entries(WRITABLE) if x.first != e.first]
-    new_target_fi = parse_whole(path, new_target)
-    new_source_fi = parse_whole(e.path, new_source)
+    # a `|+` scalar takes its trailing blank lines along
+    last = trim_end(e.fi.lines, e.first, e.end, e.node, e.fi.text)
+    pieces = build_pieces("".join(e.fi.lines[e.first : last + 1]), None)
+    old_raw, new_target, new_target_fi, target_fi = plan_add(disc, path, pieces)
+    known = [x.id for x in target_fi.entries()]
+    new_source, new_source_fi, source_known = plan_cut(e)
     moved = next(
         x
         for x in whole_checks(disc, path, new_target_fi, known + [ident], {ident})
         if x.id == ident
     )
     whole_checks(disc, e.path, new_source_fi, source_known)
+    check_values(target_fi, new_target_fi, skip=(ident,))
+    check_values(e.fi, new_source_fi, skip=(ident,))
+    if values_of(new_target_fi)[(ident, 0)] != values_of(e.fi)[(ident, 0)]:
+        raise RuntimeError(
+            f"{ident} would not keep its value when moved, so nothing was "
+            f"written{newline_hint(e.fi.text)}"
+        )
     validate_entry(moved, disc.cfg)
     # the target goes first, so a crash between the writes leaves a duplicate, never a loss
     results = commit(
@@ -1755,7 +1841,7 @@ def cmd_move(args):
     )
     entity_id, note = results[ident]
     notes = [note] if note else []
-    if not new_source_fi.entries(WRITABLE):
+    if not new_source_fi.entries():
         notes.append(
             f"{e.path} has no entries left; it stays in place, and Home Assistant "
             "reads it as empty"
