@@ -50,9 +50,9 @@ exactly. All commands output YAML by default; add `--format json` for JSON.
    every stored run with its `start` and `trigger`, which usually answers
    it; `show --run <id>` only when you need one run's steps.
 5. **What did a run change?** `show` prints the run's `context_id`; `ha-history logbook --context <id>` (QueryHistory) lists every entity that run changed. An automation the run started has its own context.
-6. **Found the fault?** Fix the automation with `EditAutomation`
-   (`ha-automation get`, edit in place, `ha-automation update`), not with a
-   hand-written splice script.
+6. **Found the fault?** Fix an automation with `EditAutomation` and a script
+   with `EditScript`: `get`, the Edit tool on that file, then `update`. A hook
+   blocks shell writes to those files.
 
 ## Outcome values
 

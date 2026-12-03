@@ -550,8 +550,8 @@ class Create(Base):
         self.assertIn("To register a directory", err)
         self.assertIn("!include_dir_merge_list", err)
 
-    def test_input_that_is_not_one_automation(self):
-        for text in ("- alias: a\n- alias: b\n", "just a string\n", "{alias: x}\n"):
+    def test_input_that_is_not_an_automation(self):
+        for text in ("just a string\n", "{alias: x}\n", "[]\n", "- just\n- strings\n"):
             self.fails("create", self.new_input(text), "--to", "automations_lab.yaml")
 
     def test_failed_confirm_restores_an_existing_file(self):
@@ -600,6 +600,304 @@ class Create(Base):
         self.assertEqual(
             sorted(os.listdir(self.path("automations"))), ["fresh.yaml", "one.yaml"]
         )
+
+
+MULTI = """\
+# Header of the input.
+# Second header line.
+
+# Above the first.
+- alias: One
+  id: multi_one
+  triggers: []
+  actions:
+    - &ping
+      action: persistent_notification.create
+      data:
+        message: hi
+
+# Between the two.
+- alias: Two
+  triggers: []
+  actions:
+    - *ping
+"""
+
+
+class MultiCreate(Base):
+    def made(self, out):
+        return [c["id"] for c in out["created"]]
+
+    def test_several_entries_keep_header_comments_and_blank_lines(self):
+        before = self.snapshot()
+        out = self.ok("create", self.new_input(MULTI), "--to", "automations_lab.yaml")
+        self.assertEqual(out["file"], self.path("automations_lab.yaml"))
+        self.assertEqual(self.made(out)[0], "multi_one")
+        two = self.made(out)[1]
+        self.assertRegex(two, r"^\d{13}$")
+        self.assertNotEqual(two, "multi_one")
+        old = before["automations_lab.yaml"].decode()
+        new = self.read("automations_lab.yaml")
+        self.assertTrue(new.startswith(old + "\n# Header of the input.\n"))
+        self.assertEqual(
+            new[len(old) :],
+            MULTI.replace("id: multi_one", 'id: "multi_one"')
+            .replace("- alias: Two\n", f'- id: "{two}"\n  alias: Two\n')
+            .join(["\n", ""]),
+        )
+        after = self.snapshot()
+        self.assertEqual(
+            {k for k in after if after[k] != before.get(k)}, {"automations_lab.yaml"}
+        )
+        self.assertEqual(self.fake.reloads(), [{"id": "multi_one"}, {"id": two}])
+        first = out["created"][0]
+        self.assertEqual(first["entity_id"], "automation.multi_one")
+        lines = new.split("\n")
+        self.assertTrue(lines[first["first_line"] - 1].startswith("# Above the first"))
+        self.assertNotIn("alias", out)
+
+    def test_header_goes_to_the_top_of_a_new_file(self):
+        out = self.ok("create", self.new_input(MULTI), "--to", "automations/multi.yaml")
+        text = self.read("automations/multi.yaml")
+        self.assertTrue(text.startswith("# Header of the input.\n# Second header"))
+        self.assertEqual(len(yaml.safe_load(text)), 2)
+        self.assertEqual(len(out["created"]), 2)
+
+    def test_a_target_with_only_comments_keeps_them_above_the_entries(self):
+        self.put("automations/notes.yaml", "# Notes about this file\n")
+        self.fake.sync()
+        self.ok("create", self.new_input(MULTI), "--to", "automations/notes.yaml")
+        text = self.read("automations/notes.yaml")
+        self.assertTrue(
+            text.startswith("# Notes about this file\n\n# Header of the input.\n")
+        )
+        self.assertEqual(len(yaml.safe_load(text)), 2)
+
+    def test_the_target_keeps_its_own_indentation(self):
+        self.put(
+            "automations_lab.yaml",
+            "  - id: indented\n    alias: Indented\n    triggers: []\n    actions: []\n",
+        )
+        self.ok("create", self.new_input(MULTI), "--to", "automations_lab.yaml")
+        text = self.read("automations_lab.yaml")
+        self.assertIn(
+            '\n  # Above the first.\n  - alias: One\n    id: "multi_one"\n    triggers: []\n',
+            text,
+        )
+        self.assertIn("\n  # Between the two.\n  - id:", text)
+        self.assertEqual(len(yaml.safe_load(text)), 3)
+
+    def test_an_anchor_defined_in_one_entry_works_in_another(self):
+        self.ok("create", self.new_input(MULTI), "--to", "automations/multi.yaml")
+        loaded = yaml.safe_load(self.read("automations/multi.yaml"))
+        self.assertEqual(loaded[0]["actions"], loaded[1]["actions"])
+        header = self.text("get", "multi_one").split("\n", 1)[0]
+        self.assertIn("defines anchors used by", header)
+
+    def test_one_bad_entry_writes_nothing_and_is_named(self):
+        text = MULTI + (
+            "- id: needs_secret\n  alias: S\n  triggers:\n    - trigger: webhook\n"
+            "      webhook_id: !secret not_there\n  actions: []\n"
+        )
+        before = self.snapshot()
+        err = self.fails("create", self.new_input(text), "--to", "automations_lab.yaml")
+        self.assertIn("needs_secret", err)
+        self.assertIn("not_there", err)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.fake.reloads(), [])
+
+    def test_home_assistant_rejecting_one_entry_writes_nothing(self):
+        self.fake.invalid = "bad trigger"
+        before = self.snapshot()
+        err = self.fails(
+            "create", self.new_input(MULTI), "--to", "automations_lab.yaml"
+        )
+        self.assertIn("bad trigger", err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_ids_must_be_unique_within_the_input_and_across_files(self):
+        before = self.snapshot()
+        twice = "- id: same\n  alias: A\n- id: same\n  alias: B\n"
+        self.assertIn(
+            "occurs twice",
+            self.fails("create", self.new_input(twice), "--to", "automations_lab.yaml"),
+        )
+        taken = "- id: fresh_one\n  alias: A\n- id: ui_slug\n  alias: B\n"
+        self.assertIn(
+            "ui_slug already exists",
+            self.fails("create", self.new_input(taken), "--to", "automations_lab.yaml"),
+        )
+        self.assertEqual(self.snapshot(), before)
+
+    def test_an_alias_without_its_anchor_is_refused(self):
+        text = "- id: lonely\n  alias: L\n  actions:\n    - *ping\n"
+        err = self.fails("create", self.new_input(text), "--to", "automations_lab.yaml")
+        self.assertIn("&ping", err)
+
+    def test_failed_reload_restores_the_file_and_drops_every_new_row(self):
+        self.fake.unavailable.add("multi_one")
+        before = self.snapshot()
+        err = self.fails(
+            "create", self.new_input(MULTI), "--to", "automations_lab.yaml"
+        )
+        self.assertIn("restored the original", err)
+        self.assertEqual(self.snapshot(), before)
+        rows = {r["unique_id"] for r in self.fake.registry}
+        self.assertNotIn("multi_one", rows)
+        self.assertEqual(len([r for r in rows if r.isdigit() and len(r) == 13]), 1)
+        self.assertIn("removed the registry entry automation.multi_one", err)
+        reloaded = [r["id"] for r in self.fake.reloads()]
+        self.assertEqual(reloaded[:2], reloaded[2:])
+
+    def test_a_row_that_existed_before_is_never_dropped(self):
+        self.fake.registry.append(
+            {
+                "entity_id": "automation.multi_one",
+                "platform": "automation",
+                "unique_id": "multi_one",
+            }
+        )
+        self.fake.unavailable.add("multi_one")
+        self.fails("create", self.new_input(MULTI), "--to", "automations_lab.yaml")
+        self.assertIn("multi_one", {r["unique_id"] for r in self.fake.registry})
+
+    def test_a_single_entry_list_keeps_the_single_entry_output(self):
+        out = self.ok(
+            "create",
+            self.new_input("- alias: Solo\n  triggers: []\n  actions: []\n"),
+            "--to",
+            "automations_lab.yaml",
+        )
+        self.assertEqual(
+            list(out),
+            ["id", "entity_id", "file", "first_line", "last_line", "hint"],
+        )
+
+
+COMMENTED = "# Header of c.\n\n# Owned by the entry.\n- id: with_comment\n  alias: C\n"
+
+
+class Move(Base):
+    def moved_calls(self, kind):
+        return [c for c in self.fake.calls if c.get("type") == kind]
+
+    def test_move_to_a_new_file_takes_the_entry_with_its_comments(self):
+        self.put("automations/c.yaml", COMMENTED)
+        self.fake.sync()
+        before = self.snapshot()
+        out = self.ok("move", "with_comment", "--to", "automations/sub/d.yaml")
+        self.assertEqual(
+            self.read("automations/sub/d.yaml"), COMMENTED.split("\n\n", 1)[1]
+        )
+        self.assertEqual(self.read("automations/c.yaml"), "# Header of c.\n\n")
+        after = self.snapshot()
+        changed = {k for k in after if after[k] != before.get(k)}
+        self.assertEqual(changed, {"automations/c.yaml", "automations/sub/d.yaml"})
+        self.assertEqual(out["id"], "with_comment")
+        self.assertEqual(out["entity_id"], "automation.with_comment")
+        self.assertEqual(out["file"], self.path("automations/sub/d.yaml"))
+        self.assertEqual(out["moved_from"], self.path("automations/c.yaml"))
+        self.assertEqual((out["first_line"], out["last_line"]), (1, 3))
+        self.assertIn("no entries left", out["note"])
+        self.assertEqual(self.fake.reloads(), [{"id": "with_comment"}])
+        self.assertEqual(self.moved_calls("config/entity_registry/remove"), [])
+
+    def test_move_into_an_existing_file_appends_in_its_style(self):
+        self.put(
+            "automations/c.yaml",
+            "  - id: indented\n    alias: Indented\n    triggers: []\n    actions: []\n",
+        )
+        self.fake.sync()
+        out = self.ok("move", "lab_third", "--to", "automations/c.yaml")
+        text = self.read("automations/c.yaml")
+        self.assertTrue(
+            text.endswith(
+                "\n  - id: lab_third\n    alias: Third\n    triggers: []\n    actions: []\n"
+            )
+        )
+        self.assertNotIn("lab_third", self.read("automations_lab.yaml"))
+        self.assertNotIn("note", out)
+        # only the entry's own lines moved
+        self.assertEqual(
+            self.read("automations_lab.yaml"),
+            HEADER + LAB_FIRST + LAB_SECOND + FLOATING,
+        )
+
+    def test_the_id_is_kept_as_written(self):
+        self.ok("move", "ui_slug", "--to", "automations/x.yaml")
+        self.assertTrue(self.read("automations/x.yaml").startswith("- id: ui_slug\n"))
+        self.assertIn("1789900000001", self.read("automations.yaml"))
+
+    def test_moving_to_the_same_file_is_refused(self):
+        before = self.snapshot()
+        err = self.fails("move", "lab_third", "--to", "automations_lab.yaml")
+        self.assertIn("already in", err)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_anchors_shared_with_another_entry_refuse_the_move(self):
+        before = self.snapshot()
+        err = self.fails("move", "lab_second", "--to", "automations/x.yaml")
+        self.assertIn("&notify", err)
+        self.assertIn("lab_first", err)
+        err = self.fails("move", "lab_first", "--to", "automations/x.yaml")
+        self.assertIn("lab_second", err)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.fake.reloads(), [])
+
+    def test_failed_check_restores_both_files_and_keeps_the_registry_entry(self):
+        before = self.snapshot()
+        self.fake.unavailable.add("lab_third")
+        err = self.fails("move", "lab_third", "--to", "automations/x.yaml")
+        self.assertIn("restored the original", err)
+        self.assertEqual(self.snapshot(), before)
+        self.assertIn("lab_third", {r["unique_id"] for r in self.fake.registry})
+        self.assertEqual(self.moved_calls("config/entity_registry/remove"), [])
+        self.assertEqual(self.fake.reloads(), [{"id": "lab_third"}] * 2)
+
+    def test_both_files_are_checked_before_either_is_written(self):
+        before = self.snapshot()
+        self.fake.invalid = "bad trigger"
+        err = self.fails("move", "lab_third", "--to", "automations/x.yaml")
+        self.assertIn("bad trigger", err)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.fake.reloads(), [])
+
+    def test_the_target_is_written_before_the_source(self):
+        order = []
+        real = self.tool.atomic_write
+        self.tool.atomic_write = lambda path, raw: (
+            order.append(path),
+            real(path, raw),
+        )[1]
+        self.ok("move", "lab_third", "--to", "automations/x.yaml")
+        self.assertEqual(
+            order,
+            [self.path("automations/x.yaml"), self.path("automations_lab.yaml")],
+        )
+
+    def test_read_only_source_and_target_are_refused(self):
+        self.put(
+            "configuration.yaml",
+            CONFIGURATION + "automation each: !include_dir_list singles/\n",
+        )
+        self.put("singles/a.yaml", "id: single_a\nalias: A\n")
+        self.fake.sync()
+        before = self.snapshot()
+        self.assertIn(
+            "read-only", self.fails("move", "single_a", "--to", "automations/x.yaml")
+        )
+        self.assertIn(
+            "read-only", self.fails("move", "lab_third", "--to", "singles/new.yaml")
+        )
+        self.assertIn(
+            "outside every automation include",
+            self.fails("move", "lab_third", "--to", "elsewhere.yaml"),
+        )
+        self.assertEqual(self.snapshot(), before)
+
+    def test_move_by_entity_id(self):
+        out = self.ok("move", "automation.lab_third", "--to", "automations/x.yaml")
+        self.assertEqual(out["id"], "lab_third")
 
 
 class Validation(Base):

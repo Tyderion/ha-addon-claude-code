@@ -70,6 +70,8 @@ scenes, groups, persons, files}}`, keys present only when non-empty;
 - **Before removing or replacing a device**: `refs --device` shows the
   device_id references too. Those break even when a new device keeps the
   same entity_ids, because the new device gets a new device_id.
+- **Fixing what it finds in an automation or script**: edit it with
+  EditAutomation or EditScript, which reload only that entry.
 
 ## Limits
 

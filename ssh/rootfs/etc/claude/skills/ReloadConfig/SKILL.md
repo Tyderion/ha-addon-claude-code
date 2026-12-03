@@ -5,8 +5,8 @@ description:
   needed instead. USE WHEN a YAML file was edited, or the user asks to
   reload config or restart Home Assistant; ha-reload hot-reloads, ha core
   restart only when a reload cannot pick the change up. NOT FOR applying an
-  edited automation, which ha-automation update reloads on its own
-  (EditAutomation).
+  edited automation or script, which ha-automation update and ha-script
+  update reload on their own (EditAutomation, EditScript).
 ---
 
 # ReloadConfig

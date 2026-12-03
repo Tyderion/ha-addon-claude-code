@@ -61,6 +61,9 @@ result back; prefer it for device-backed `select`/`number`/`text` too,
 which `call` accepts unverified. `input_button.press` is not a value and
 is called here.
 
+A script's YAML, writing or changing one: `ha-script` (EditScript); `call`
+only runs it.
+
 ## Dangerous services
 
 `homeassistant.restart/stop`, `hassio.*`, `recorder.purge*`, `shell_command.*` and `update.install` are refused unless `--unsafe` is passed, and the add-on's permission hook asks the user before any call with `--unsafe`. Prefer the `ha` CLI equivalents (`ha core restart`, `ha apps update <slug> --backup`) where they exist; they ask too, and the log is clearer. ManageSystem says which update goes through which path.

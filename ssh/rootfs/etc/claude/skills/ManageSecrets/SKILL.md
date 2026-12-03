@@ -58,7 +58,7 @@ transcript anyway; store that one with `ha-secrets add <key> <value>`.
 
 ```bash
 ha-secrets webhook x3_reader_webhook_id --prefix "x3 battery" --comment "X3 battery log, sent by the NAS feed"
-# automation trigger:  webhook_id: !secret x3_reader_webhook_id   then ha-reload
+# automation trigger:  webhook_id: !secret x3_reader_webhook_id   then ha-automation update (EditAutomation)
 ha-secrets fire x3_reader_webhook_id --data battery=87
 ha-trace show automation.x3_reader_battery
 ```

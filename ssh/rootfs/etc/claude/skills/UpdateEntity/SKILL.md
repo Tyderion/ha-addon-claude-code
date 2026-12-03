@@ -6,8 +6,9 @@ description:
   renaming an entity or device, moving it to another area, adding or
   removing a label on it, setting an icon, hiding it, or changing an
   entity_id. NOT FOR pausing an automation (automation.turn_off via
-  CallService; a registry disable removes it), renaming an automation (its
-  alias in the YAML, EditAutomation), disabling an integration
+  CallService; a registry disable removes it), renaming an automation or
+  script (its alias in the YAML, EditAutomation, EditScript), disabling an
+  integration
   (ManageIntegration), or creating, renaming, changing or deleting the
   areas, floors and labels themselves (ManageAreas).
 ---
@@ -97,7 +98,9 @@ ha-entities rename light.hue_color_lamp_1 light.kitchen_ceiling
 <entity> --device` (FindReferences) covers all its entities in one
    call. After the real rename, Home Assistant does not rewrite YAML:
    update every file in `references` with the Edit tool and run
-   `ha-reload`. `.storage` hits are UI dashboards (`ha-dashboard`) or
+   `ha-reload`; for a line inside an automation or script, apply it with
+   `ha-automation update` or `ha-script update` instead (EditAutomation,
+   EditScript). `.storage` hits are UI dashboards (`ha-dashboard`) or
    config entries (`ha-integrations`), never hand edits.
 
 ## Gotchas

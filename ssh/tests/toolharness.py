@@ -6,6 +6,12 @@ namespace: the test's fakes for the connection layer (ha_result, ha_http, ...)
 plus the real, connection-free helpers (print_output, run_cli, ...). Every call
 executes the tool afresh, so module-level caches never leak between tests.
 run_tool() runs its main() the way the shell would and captures the outcome.
+
+The tools built on the shared engine (ha_entries) get a fresh copy of it per
+call too. What load_tool returns for them reads and writes the engine's own
+globals, so a test sets `tool.CONFIG_DIR`, `tool.POLL_SECONDS`,
+`tool.POLL_INTERVAL` or patches `tool.reload_id`, `tool.state_of`,
+`tool.ha_http` and `tool.ha_result` as if they were the tool's.
 """
 
 import importlib.util
@@ -51,13 +57,40 @@ def load_ha_lib():
     return _load("real_ha_lib", os.path.join(BIN, "ha_lib.py"))
 
 
+# Tools whose logic lives in ha_entries
+ENTITY_TOOLS = ("ha-automation", "ha-script")
+
+
+class EngineTool:
+    """A tool module together with the ha_entries copy it runs on."""
+
+    def __init__(self, tool, engine):
+        object.__setattr__(self, "_tool", tool)
+        object.__setattr__(self, "_engine", engine)
+
+    def __getattr__(self, name):
+        if hasattr(self._tool, name):
+            return getattr(self._tool, name)
+        return getattr(self._engine, name)
+
+    def __setattr__(self, name, value):
+        owner = self._tool if hasattr(self._tool, name) else self._engine
+        setattr(owner, name, value)
+
+
 def load_tool(name, **fakes):
     """Load rootfs/usr/local/bin/<name>.py with `fakes` as its ha_lib."""
     real = load_ha_lib()
     sys.modules["ha_lib"] = types.SimpleNamespace(
         **{n: getattr(real, n) for n in SHARED}, **fakes
     )
-    return _load(name.replace("-", "_"), os.path.join(BIN, f"{name}.py"))
+    if name not in ENTITY_TOOLS:
+        return _load(name.replace("-", "_"), os.path.join(BIN, f"{name}.py"))
+    engine = _load("ha_entries", os.path.join(BIN, "ha_entries.py"))
+    sys.modules["ha_entries"] = engine
+    return EngineTool(
+        _load(name.replace("-", "_"), os.path.join(BIN, f"{name}.py")), engine
+    )
 
 
 def run_tool(tool, prog, *argv):
