@@ -1,4 +1,4 @@
-ARG BUILD_FROM=ghcr.io/hassio-addons/base:21.0.5
+ARG BUILD_FROM=ghcr.io/hassio-addons/base:21.1.0
 # hadolint ignore=DL3006
 FROM ${BUILD_FROM}
 
@@ -16,9 +16,14 @@ ARG BUILD_ARCH=amd64
 ARG HA_CLI_VERSION="4.46.0"
 ARG CLAUDE_VERSION="2.1.221"
 
-# hadolint ignore=DL3003,DL3042
+# The base image pins some packages to exact versions in /etc/apk/world.
+# Alpine drops those versions when it updates the packages, and then -dev
+# packages that need the new version cannot be installed. Unpin and upgrade.
+# hadolint ignore=DL3003,DL3017,DL3042
 RUN \
-    apk add --no-cache --virtual .build-dependencies \
+    sed -i -E 's/^([^=<>~]+)[=<>~].*$/\1/' /etc/apk/world \
+    && apk upgrade --no-cache \
+    && apk add --no-cache --virtual .build-dependencies \
         bsd-compat-headers \
         build-base \
         cmake \
@@ -45,6 +50,7 @@ RUN \
         git \
         htop \
         json-c \
+        kitty-terminfo \
         libgcc \
         libltdl \
         libstdc++ \
@@ -81,6 +87,9 @@ RUN \
         zsh-syntax-highlighting \
         zsh \
     \
+    && infocmp -x ghostty \
+        | sed 's/^ghostty|/xterm-ghostty|ghostty|/' \
+        | tic -x - \
     && git clone --depth 1 \
         https://github.com/robbyrussell/oh-my-zsh.git ~/.oh-my-zsh \
     \
