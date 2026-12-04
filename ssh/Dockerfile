@@ -56,6 +56,7 @@ RUN \
         nano-syntax \
         nano \
         ncurses \
+        ncurses-terminfo \
         net-tools \
         nmap \
         nodejs \
