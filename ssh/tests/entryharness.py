@@ -241,3 +241,44 @@ class SharedTests:
         header = self.text("get", "lab_second").split("\n", 1)[0]
         self.assertIn("&notify", header)
         self.assertIn("lab_first", header)
+
+    # The live test on Home Assistant (2026-12-04) found that taking the last
+    # entry out of a file left the blank line in front of it behind.
+    def round_trip_files(self):
+        """(ui file, lab file, split file) of this tool's tree."""
+        return [
+            k
+            for k in self.files
+            if k.endswith(".yaml") and k not in ("configuration.yaml", "secrets.yaml")
+        ]
+
+    def test_moving_the_last_entry_out_and_back_changes_no_byte(self):
+        """Both kinds of file: the UI file puts no blank line between entries,
+        the lab file does. A file left with one entry no longer shows which,
+        so each round trip leaves two behind."""
+        files = self.round_trip_files()
+        split = next(f for f in files if "/" in f)
+        ui = next(f for f in files if "/" not in f and "lab" not in f)
+        third = self.ok("create", self.new_input(), "--to", ui)["id"]
+        self.assertNotIn("\n\n", self.read(ui))  # created in the UI file's style
+        for ident in (third, "lab_third"):
+            with self.subTest(ident):
+                before = self.snapshot()
+                home = self.ok("get", ident, "--format", "json")["file"]
+                self.ok("move", ident, "--to", split)
+                self.ok("move", ident, "--to", os.path.relpath(home, self.root))
+                self.assertEqual(self.snapshot(), before)
+
+    def test_the_emptied_end_of_a_file_has_no_stray_blank_line(self):
+        split = next(f for f in self.round_trip_files() if "/" in f)
+        self.ok("move", "ui_slug", "--to", split)
+        ui = next(f for f in self.round_trip_files() if "/" not in f and "lab" not in f)
+        self.assertFalse(self.read(ui).endswith("\n\n"), self.read(ui))
+
+    def test_create_then_delete_changes_no_byte(self):
+        for target in self.round_trip_files():
+            with self.subTest(target):
+                before = self.snapshot()
+                out = self.ok("create", self.new_input(), "--to", target)
+                self.ok("delete", out["id"])
+                self.assertEqual(self.snapshot(), before)

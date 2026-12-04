@@ -1340,6 +1340,13 @@ def trim_end(lines, first, end, node, text):
     return last_nonblank(lines, first, end)
 
 
+def spaced(fi):
+    """Whether the file puts a blank line between entries; one written by the
+    UI does not, and a file with fewer than two entries gets the default."""
+    found = fi.entries()
+    return len(found) < 2 or any(b.first > a.last + 1 for a, b in zip(found, found[1:]))
+
+
 def append_text(fi, new_lines, eol):
     """The file's text with `new_lines` after its last entry, one blank line between."""
     if (
@@ -1364,7 +1371,12 @@ def append_text(fi, new_lines, eol):
         lines, tail = lines[:j], lines[j:]
     if lines and not lines[-1].endswith("\n"):
         lines[-1] += eol
-    if lines and not is_blank(lines[-1]) and not ends_in_keep(fi.root, fi.text):
+    if (
+        lines
+        and not is_blank(lines[-1])
+        and not ends_in_keep(fi.root, fi.text)
+        and spaced(fi)
+    ):
         lines.append(eol)
     return fi.bom + "".join(lines + new_lines + tail)
 
@@ -1632,7 +1644,19 @@ def plan_cut(e):
     """What cutting entry `e` out of its file makes: (the new text, the new text
     parsed, the ids that remain)."""
     lines = e.fi.lines
-    new_text = e.fi.bom + "".join(lines[: e.first] + lines[e.end + 1 :])
+    first = e.first
+    before = [x for x in e.fi.entries() if x.first < e.first]
+    if (
+        before
+        and all(is_blank(line) for line in lines[e.end + 1 :])
+        and first - 2 == before[-1].last
+        and is_blank(lines[first - 1])
+        and not ends_in_keep(before[-1].node, e.fi.text)
+    ):
+        # the last entry takes the one blank line that create puts between
+        # the previous entry and an appended one
+        first -= 1
+    new_text = e.fi.bom + "".join(lines[:first] + lines[e.end + 1 :])
     remaining = [x.id for x in e.fi.entries() if x.first != e.first]
     return new_text, parse_whole(e.path, new_text), remaining
 

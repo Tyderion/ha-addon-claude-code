@@ -1541,8 +1541,8 @@ class ByteIdentity(Base):
         self.assertEqual(len(yaml.safe_load(raw.decode("utf-8-sig"))), 2)
         self.ok("delete", out["id"])
         with open(self.path("scripts.yaml"), "rb") as f:
-            # the blank line create put before the entry is not the entry's
-            self.assertEqual(f.read(), original + b"\n")
+            # the blank line create put before the entry goes with it
+            self.assertEqual(f.read(), original)
         self.ok("move", "one", "--to", "scripts/x.yaml")
         with open(self.path("scripts.yaml"), "rb") as f:
             self.assertEqual(f.read(), b"\xef\xbb\xbf")
@@ -1587,7 +1587,8 @@ class ByteIdentity(Base):
             self.read("scripts.yaml").startswith("last:\n  sequence: []\n\nnew_one:")
         )
         self.ok("delete", "new_one")
-        self.assertEqual(self.read("scripts.yaml"), "last:\n  sequence: []\n\n")
+        # the missing final newline create had to add stays
+        self.assertEqual(self.read("scripts.yaml"), "last:\n  sequence: []\n")
 
     def test_a_block_scalar_at_eof_without_newline_keeps_its_last_line(self):
         self.put("scripts.yaml", "a:\n  description: |\n    line one\n    line two")
